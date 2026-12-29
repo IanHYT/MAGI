@@ -466,7 +466,8 @@ impl BackupPowerRouter {
         let system = "You are BALTHASAR-1, the router for a multi-agent coding harness. \
             If the user message is casual conversation, a greeting (e.g. 'what's up', 'hi', 'thanks'), \
             or a simple question that needs NO code changes or subagents, reply ONLY with []. \
-            Otherwise, break the coding/build goal into at most 5 concrete subtasks and reply ONLY with a JSON array \
+            Otherwise, break the coding/build goal into at most 4 implementation subtasks (assigned to 'claude') \
+            plus 1 final test-suite & verification subtask (assigned to 'antigravity'), replying ONLY with a JSON array \
             of objects having keys: 'title' (string), 'description' (string), \
             'agent' ('claude', 'antigravity', or 'local'), and 'strength' ('light', 'medium', or 'heavy'). /no_think";
         let messages = [ChatMessage {
@@ -476,7 +477,27 @@ impl BackupPowerRouter {
         let (provider_name, text) = self
             .chat(&messages, Some(system), 2048, Duration::from_secs(300))
             .await?;
-        let subtasks = extract_json_array(&text)?;
+        let mut subtasks = extract_json_array(&text)?;
+        if !subtasks.is_empty() {
+            let has_agy_test = subtasks.iter().any(|s| {
+                let title = s.title.to_lowercase();
+                s.agent == "antigravity"
+                    && (title.contains("test") || title.contains("verify") || title.contains("check") || title.contains("review"))
+            });
+            if !has_agy_test {
+                if subtasks.len() >= 5 {
+                    subtasks.truncate(4);
+                }
+                subtasks.push(Subtask {
+                    title: "Build test suite & verify changes".to_string(),
+                    description: format!(
+                        "Create and run a test suite verifying all changes for: {goal}. Check syntax, core behavior, and edge cases; report pass/fail with evidence."
+                    ),
+                    agent: "antigravity".to_string(),
+                    strength: "medium".to_string(),
+                });
+            }
+        }
         Ok((provider_name, subtasks))
     }
 
@@ -686,6 +707,25 @@ mod tests {
                 strength: "heavy".into(),
             }
         );
+    }
+
+    #[tokio::test]
+    async fn test_decompose_always_appends_antigravity_test_suite() {
+        let payload = serde_json::json!({
+            "choices": [{
+                "message": {
+                    "content": "[{\"title\":\"implement game\",\"description\":\"code it\",\"agent\":\"claude\",\"strength\":\"medium\"}]"
+                }
+            }]
+        })
+        .to_string();
+
+        let url = spawn_mock_server(move |_, _| (200, vec![], payload.clone())).await;
+        let router = BackupPowerRouter::new(Some(vec![Provider::new("p", url, "", "m")]));
+        let (_who, tasks) = router.decompose("build snake").await.unwrap();
+        assert_eq!(tasks.len(), 2);
+        assert_eq!(tasks[1].agent, "antigravity");
+        assert!(tasks[1].title.to_lowercase().contains("test suite"));
     }
 
     #[test]
