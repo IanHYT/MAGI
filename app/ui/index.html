@@ -1218,6 +1218,33 @@
   .stage.ping .bar { animation: none; }
   @keyframes ping { 50% { background: #fff; } }
 
+  /* Live tasks: one tree per goal, one hex row per task. */
+  #canvas { flex-wrap: wrap; gap: 18px; align-content: flex-start; }
+  .run-wrap.goal { flex-direction: column; align-items: stretch; flex: 0 1 560px; min-width: 340px; margin-right: 0; }
+  body .tree.hex { --hc: var(--amber); width: auto; border: 0; padding: 0; background: transparent; overflow: visible; animation: none; }
+  body .tree.hex.s-done { --hc: var(--mint); }
+  body .tree.hex.s-needs_input, body .tree.hex.alert-y { --hc: var(--yellow); }
+  body .tree.hex.s-blocked, body .tree.hex.s-cancelled, body .tree.hex.alert-r, body .tree.hex.kill-armed { --hc: var(--red); }
+  .hex-shell, .hex-row { clip-path: polygon(14px 0, calc(100% - 14px) 0, 100% 50%, calc(100% - 14px) 100%, 14px 100%, 0 50%); }
+  .hex-shell { background: var(--hc); padding: 2px; }
+  .tree.hex .hex-row.trunk { display: flex; align-items: center; gap: 10px; padding: 7px 22px; background: #000; }
+  .tree.hex .hex-row.trunk::before { display: none; }
+  .tree.hex.root > .hex-shell > .hex-row { background: var(--amber-panel); }
+  .hex-main { flex: 1; min-width: 0; }
+  .hex-title { font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .tree.hex .tree-activity { display: flex; flex-direction: row; align-items: baseline; gap: 8px; margin: 3px 0 0; padding: 0; border: 0; background: transparent; font-size: 9px; opacity: .75; min-width: 0; }
+  .tree.hex .tree-activity-text { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin: 0; min-width: 0; }
+  .tree.hex .tree-act-state { display: none; }
+  .tree.hex .tree-elapsed { order: 1; margin: 0; }
+  .tree.hex .tree-elapsed:empty { display: none; }
+  .hex-state { color: var(--hc); font-size: 10px; font-weight: bold; letter-spacing: .1em; }
+  .hex-fold { font-size: 10px; padding: 2px 6px; }
+  .hex-kids { margin-left: 22px; padding-left: 20px; border-left: 2px solid var(--amber); }
+  .hex-kids .hex-node, .hex-kids > .tree { position: relative; margin-top: 8px; }
+  .hex-kids .tree.hex::before { content: ''; position: absolute; left: -20px; top: 50%; width: 20px; border-top: 2px solid var(--amber); }
+  .run-wrap.folded > .hex-kids, .hex-node.folded > .hex-kids { display: none; }
+  .tree.hex.kill-armed .hex-row.trunk { opacity: .5; }
+
   /* ================= RIGHT SLIDE-OUT DRAWER ================= */
   #drawer {
     position: fixed;
@@ -2276,7 +2303,7 @@
 
     <div class="trees-col">
       <div class="canvas-header">
-        <span>DELEGATION TREES // CLICK HEADER TO FOLD • CLICK TRUNK OR MAGI NODE TO INSPECT &amp; CHAT</span>
+        <span>DELEGATION TREES // CLICK A ROW OR MAGI NODE TO INSPECT &amp; CHAT</span>
         <div class="canvas-legend">
           <span><i class="legend-dot" style="background:var(--mint)"></i>DONE/SYNC</span>
           <span><i class="legend-dot" style="background:var(--yellow)"></i>NEEDS INPUT</span>
@@ -4208,7 +4235,6 @@ window.MAGI_BRIDGE.onEvent('magi://verdict', (payload) => {
   if (drawerTarget && drawerTarget.kind === 'magi') refreshDrawer();
 });
 
-const LIVE_STAGES = ['OPEN', 'RUNNING', 'REVIEW / GATE', 'DONE'];
 const LIVE_LOGS = new Map();       // taskId -> [{ts, msg, lvl}]
 const LIVE_PROMPTS = new Map();    // taskId -> { prompt, options }
 const LIVE_ACTIVITY = new Map();   // taskId -> { text, startedAt, lvl, running }
@@ -4303,54 +4329,60 @@ function pushTaskLog(taskId, msg, lvl = '') {
   }
 }
 
+// A goal stays "open" in the store while its subtasks run, so show what the subtasks are doing.
+function rollupTask(task, byParent) {
+  const leaves = [];
+  const walk = t => {
+    const kids = byParent.get(t.id) || [];
+    if (kids.length) kids.forEach(walk);
+    else if (t !== task) leaves.push(t);
+  };
+  walk(task);
+  const live = leaves.filter(t => t.status !== 'cancelled');
+  if (!leaves.length) return { status: task.status, note: '' };
+  const done = live.filter(t => t.status === 'done').length;
+  const has = status => live.some(t => t.status === status);
+  let status = task.status;
+  if (status === 'open') {
+    if (!live.length) status = 'cancelled';
+    else if (done === live.length) status = 'done';
+    else if (has('needs_input')) status = 'needs_input';
+    else if (has('blocked')) status = 'blocked';
+    else if (done || has('in_progress')) status = 'in_progress';
+  }
+  return { status, note: `${done} of ${live.length} done` };
+}
+
+const STATE_WORDS = { open: 'OPEN', in_progress: 'RUNNING', needs_input: 'INPUT?', blocked: 'BLOCKED', cancelled: 'ABORTED', done: 'DONE' };
+
 function renderLiveTreeNode(task, byParent) {
   const children = byParent.get(task.id) || [];
   const el = document.createElement('div');
   const isRoot = task.parent_id == null;
-  let cls = 'tree' + (isRoot ? ' root' : '');
-  if (COLLAPSED_TASKS.has(task.id)) cls += ' collapsed';
+  const roll = rollupTask(task, byParent);
+  let cls = 'tree hex s-' + roll.status + (isRoot ? ' root' : '');
   if (ARMED_TASKS.has(task.id)) cls += ' kill-armed';
   if (LIVE_PROMPTS.has(task.id) || task.status === 'needs_input') cls += ' alert-y';
   else if (task.status === 'blocked' || task.status === 'cancelled') cls += ' alert-r';
   el.className = cls;
 
-  const stageStates = {
-    open:        ['active', 'wait', 'wait', 'wait'],
-    in_progress: ['done', 'active', 'wait', 'wait'],
-    needs_input: ['done', 'done', 'input', 'wait'],
-    blocked:     ['done', 'fail', 'wait', 'wait'],
-    cancelled:   ['done', 'fail dead', 'wait', 'wait'],
-    done:        ['done', 'done', 'done', 'done'],
-  }[task.status] || ['wait', 'wait', 'wait', 'wait'];
-
-  const labels = {
-    open:        ['OPEN', '', '', ''],
-    in_progress: ['SYNC', 'RUN', '', ''],
-    needs_input: ['SYNC', 'SYNC', 'INPUT?', ''],
-    blocked:     ['SYNC', 'FAIL', '', ''],
-    cancelled:   ['SYNC', 'ABORT', '', ''],
-    done:        ['SYNC', 'SYNC', 'SYNC', 'DONE'],
-  }[task.status] || ['', '', '', ''];
-
   const owner = (task.owner_agent || 'UNASSIGNED').toUpperCase();
-  const created = task.created_at ? String(task.created_at).slice(11, 19) : ts();
+  const who = children.length ? 'GOAL' : owner;
   const act = LIVE_ACTIVITY.get(task.id);
-  const actRunning = act ? act.running : task.status === 'in_progress';
   const actCls = act ? (act.lvl === 'err' ? ' err' : act.lvl === 'warn' ? ' warn' : act.running ? ' running' : '') : (task.status === 'in_progress' ? ' running' : task.status === 'needs_input' ? ' warn' : task.status === 'blocked' ? ' err' : '');
-  const actLabel = act ? (act.lvl === 'err' ? 'ERROR' : act.lvl === 'warn' ? 'WAITING' : act.running ? 'ACTIVE' : 'IDLE') : (task.status === 'in_progress' ? 'ACTIVE' : task.status === 'needs_input' ? 'WAITING' : task.status === 'blocked' ? 'BLOCKED' : task.status === 'done' ? 'DONE' : 'IDLE');
-  const actText = act ? act.text : (task.summary || (task.status === 'open' ? 'waiting to start…' : ''));
-  const actElapsed = act ? fmtElapsed(Date.now() - act.startedAt) : (actRunning ? '00:00' : '');
+  const actText = roll.note || (act ? act.text : (task.summary || (task.status === 'open' ? 'waiting to start…' : '')));
+  const actElapsed = roll.note ? '' : (act ? fmtElapsed(Date.now() - act.startedAt) : (task.status === 'in_progress' ? '00:00' : ''));
   el.dataset.taskId = String(task.id);
   el.dataset.taskStatus = task.status;
   el.innerHTML =
-    `<div class="tree-head"><b>${escapeHtml(owner)}</b><span>#${task.id} ${escapeHtml(task.title)}<em class="fold-badge"></em><br><small>${escapeHtml(task.status)} • ${escapeHtml(created)}</small></span><button type="button" class="tree-kill-btn" title="Kill task tree">✕</button></div>` +
     `<div class="kill-confirm-bar"><button type="button" class="btn-confirm-kill">[ CONFIRM KILL ]</button><button type="button" class="btn-cancel-kill">[ cancel ]</button></div>` +
-    `<div class="trunk">${LIVE_STAGES.map((s, i) => {
-      const stCls = stageStates[i];
-      const w = stCls.includes('done') || stCls.includes('fail') ? '100%' : stCls.includes('active') ? '55%' : '0%';
-      return `<div class="stage ${stCls}" data-i="${i}"><div class="bar"><i style="width:${w}"></i><span><em>${s}</em><em class="at"></em><em class="sync">${labels[i]}</em></span></div></div>`;
-    }).join('')}</div>` +
-    `<div class="tree-activity${actCls}"><div class="tree-activity-top"><span class="tree-activity-dot"></span><span class="tree-act-state">${actLabel}</span><span class="tree-elapsed">${actElapsed}</span></div><div class="tree-activity-text" title="${escapeHtml(actText)}">${escapeHtml(actText)}</div></div>`;
+    `<div class="hex-shell"><div class="hex-row trunk">` +
+      `<div class="hex-main"><div class="hex-title"><b>${escapeHtml(who)}</b> #${task.id} ${escapeHtml(task.title)}</div>` +
+        `<div class="tree-activity${actCls}"><span class="tree-act-state"></span><span class="tree-elapsed">${actElapsed}</span><span class="tree-activity-text" title="${escapeHtml(actText)}">${escapeHtml(actText)}</span></div></div>` +
+      `<span class="hex-state">${STATE_WORDS[roll.status] || escapeHtml(roll.status)}</span>` +
+      (children.length ? `<button type="button" class="hex-fold" title="Fold subtasks"></button>` : '') +
+      `<button type="button" class="tree-kill-btn" title="Kill task tree">✕</button>` +
+    `</div></div>`;
   attachKillSwitch(el, async () => {
     try {
       await window.MAGI_BRIDGE.invoke('kill_task_tree', { taskId: task.id });
@@ -4442,67 +4474,29 @@ function renderLiveTreeNode(task, byParent) {
   };
 
   el.querySelector('.trunk').onclick = () => openDrawerForTree(el);
-  const head = el.querySelector('.tree-head');
-  const updateBadge = () => {
-    const badge = el.querySelector('.fold-badge');
-    if (!badge) return;
-    if (el.classList.contains('collapsed')) {
-      const hidden = Array.from(el.parentElement.querySelectorAll('.tree')).filter(t => t !== el).length;
-      badge.textContent = hidden > 0 ? ` [+${hidden} sub]` : ' [folded]';
-    } else {
-      badge.textContent = '';
-    }
-  };
-  head.onclick = () => {
-    const collapsed = el.classList.toggle('collapsed');
-    if (collapsed) COLLAPSED_TASKS.add(task.id);
-    else COLLAPSED_TASKS.delete(task.id);
-    updateBadge();
-  };
 
-  if (isRoot) {
-    const wrap = document.createElement('div');
-    wrap.className = 'run-wrap';
-    wrap.appendChild(el);
-    if (children.length > 0) {
-      const link = document.createElement('div');
-      link.className = 'link';
-      wrap.appendChild(link);
-      const col = document.createElement('div');
-      col.className = 'col';
-      for (const ch of children) {
-        const b = document.createElement('div');
-        b.className = 'branch';
-        const stub = document.createElement('div');
-        stub.className = 'stub';
-        b.appendChild(stub);
-        b.appendChild(renderLiveTreeNode(ch, byParent));
-        col.appendChild(b);
-      }
-      wrap.appendChild(col);
-    }
-    setTimeout(updateBadge, 0);
-    return wrap;
-  }
-
+  const node = document.createElement('div');
+  node.className = isRoot ? 'run-wrap goal' : 'hex-node';
+  node.appendChild(el);
   if (children.length > 0) {
-    const frag = document.createDocumentFragment();
-    frag.appendChild(el);
-    for (const ch of children) {
-      const b = document.createElement('div');
-      b.className = 'branch';
-      const l2 = document.createElement('div');
-      l2.className = 'link';
-      b.appendChild(l2);
-      b.appendChild(renderLiveTreeNode(ch, byParent));
-      frag.appendChild(b);
-    }
-    setTimeout(updateBadge, 0);
-    return frag;
+    const kids = document.createElement('div');
+    kids.className = 'hex-kids';
+    for (const ch of children) kids.appendChild(renderLiveTreeNode(ch, byParent));
+    node.appendChild(kids);
+    const fold = el.querySelector('.hex-fold');
+    const paint = () => {
+      const folded = COLLAPSED_TASKS.has(task.id);
+      node.classList.toggle('folded', folded);
+      fold.textContent = folded ? `▸ ${children.length}` : '▾';
+    };
+    fold.onclick = (e) => {
+      e.stopPropagation();
+      COLLAPSED_TASKS.has(task.id) ? COLLAPSED_TASKS.delete(task.id) : COLLAPSED_TASKS.add(task.id);
+      paint();
+    };
+    paint();
   }
-
-  setTimeout(updateBadge, 0);
-  return el;
+  return node;
 }
 
 function applyLiveState(state) {
