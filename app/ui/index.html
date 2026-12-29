@@ -3590,14 +3590,28 @@ function renderLiveTreeNode(task, byParent) {
   let pendingOptions = null;
   if (LIVE_PROMPTS.has(task.id)) {
     const pr = LIVE_PROMPTS.get(task.id);
+    let parsedOpts = null;
+    const m = String(pr.prompt || '').match(/\[("[^"]+"(?:\s*,\s*"[^"]+")*)\]/);
+    if (m) {
+      try {
+        const arr = JSON.parse('[' + m[1] + ']');
+        if (Array.isArray(arr) && arr.length > 0) parsedOpts = arr;
+      } catch (_) {}
+    }
+    const nonYn = Array.isArray(pr.options) && pr.options.some(o => !/^(y|n|yes|no)$/i.test(String(o)));
+    const btnOpts = parsedOpts || (nonYn ? pr.options : ['Approve', 'Deny']);
+    const isYesNo = btnOpts.length === 2 && btnOpts[0] === 'Approve' && btnOpts[1] === 'Deny';
     pendingOptions = {
       ask: pr.prompt,
-      options: ['Approve', 'Deny'],
+      options: btnOpts,
       kind: 'warn',
       resolve: async (opt) => {
-        const answer = opt === 'Approve' ? 'y' : 'n';
+        const answer = isYesNo
+          ? (opt === 'Approve' ? 'y' : 'n')
+          : (el.hint ? `${opt}: ${el.hint}` : opt);
         LIVE_PROMPTS.delete(task.id);
         await window.MAGI_BRIDGE.invoke('answer_prompt', { taskId: task.id, answer });
+        el.hint = '';
         await syncLiveState();
       },
     };

@@ -402,17 +402,26 @@ impl BackupPowerRouter {
                         });
                     } else {
                         let payload: Value = resp.json().await?;
-                        let raw = payload
+                        let msg_obj = payload
                             .get("choices")
                             .and_then(|c| c.get(0))
-                            .and_then(|c| c.get("message"))
+                            .and_then(|c| c.get("message"));
+                        let raw = msg_obj
                             .and_then(|m| m.get("content"))
                             .and_then(|c| c.as_str())
                             .unwrap_or("")
                             .trim()
                             .to_string();
                         let stripped = strip_think_tags(&raw);
-                        let text = if stripped.is_empty() { raw } else { stripped };
+                        let mut text = if stripped.is_empty() { raw } else { stripped };
+                        if text.is_empty() {
+                            text = msg_obj
+                                .and_then(|m| m.get("reasoning").or_else(|| m.get("reasoning_content")))
+                                .and_then(|c| c.as_str())
+                                .unwrap_or("")
+                                .trim()
+                                .to_string();
+                        }
                         return Ok((provider.name, text));
                     }
                 }

@@ -1725,7 +1725,7 @@ async fn local_chat(
     );
     let router = BackupPowerRouter::new(Some(resolve_providers(&repo, &store)));
     let (provider, reply) = router
-        .chat(&messages, Some(&system), 1024, Duration::from_secs(300))
+        .chat(&messages, Some(&system), 2048, Duration::from_secs(300))
         .await
         .map_err(|e| e.to_string())?;
     Ok(json!({
