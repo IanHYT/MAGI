@@ -130,6 +130,7 @@
   .q-time {
     color: #ffb000;
     font: bold 20px/1 'Lucida Console', monospace;
+    font-variant-numeric: tabular-nums;
     text-shadow: 0 0 8px rgba(255, 141, 0, 0.7);
     white-space: nowrap;
     justify-self: end;
@@ -2347,6 +2348,51 @@ let activeBalthasarTree = null;
 let LAST_DIAG = null;
 let autoCodegraph = true;
 
+let claudeResetTargetMs = null;
+
+function parseResetTime(str) {
+  if (!str) return null;
+  const s = String(str).trim();
+  const months = { jan:0, feb:1, mar:2, apr:3, may:4, jun:5, jul:6, aug:7, sep:8, oct:9, nov:10, dec:11 };
+  const now = new Date();
+  const m = s.match(/^(?:([a-z]{3})\s+(\d{1,2})(?:,\s*(\d{4}))?,?\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)$/i);
+  if (!m) return null;
+  let hour = parseInt(m[4], 10);
+  const minute = m[5] ? parseInt(m[5], 10) : 0;
+  const ampm = m[6].toLowerCase();
+  if (ampm === 'pm' && hour < 12) hour += 12;
+  if (ampm === 'am' && hour === 12) hour = 0;
+
+  let year = now.getFullYear();
+  let month = now.getMonth();
+  let day = now.getDate();
+  if (m[1]) {
+    const mon = months[m[1].toLowerCase()];
+    if (mon === undefined) return null;
+    month = mon;
+    day = parseInt(m[2], 10);
+    if (m[3]) year = parseInt(m[3], 10);
+  }
+  const target = new Date(year, month, day, hour, minute, 0, 0);
+  if (!m[3] && target.getTime() < now.getTime() - 60000) {
+    if (m[1]) target.setFullYear(year + 1);
+    else target.setDate(day + 1);
+  }
+  return target.getTime();
+}
+
+function tickClaudeEvaTimer() {
+  if (claudeResetTargetMs == null) return;
+  const rem = Math.max(0, claudeResetTargetMs - Date.now());
+  const totalSec = Math.floor(rem / 1000);
+  const hh = String(Math.floor(totalSec / 3600)).padStart(2, '0');
+  const mm = String(Math.floor((totalSec % 3600) / 60)).padStart(2, '0');
+  const ss = String(totalSec % 60).padStart(2, '0');
+  const cc = String(Math.floor((rem % 1000) / 10)).padStart(2, '0');
+  const el = $('t-claude');
+  if (el) el.innerHTML = `${hh}:${mm}:${ss}<span class="ms">:${cc}</span>`;
+}
+
 function renderDiagnostics(d) {
   if (!d) return;
   LAST_DIAG = d;
@@ -2416,11 +2462,19 @@ function renderDiagnostics(d) {
       if (lim.session_reset) parts.push(`resets ${lim.session_reset}`);
       if (parts.length === 0) parts.push(`${cRuns} runs`);
       $('claude-sub').textContent = parts.join(' • ');
-      $('t-claude').innerHTML = `${sPct}%<span class="ms"> 5h</span>`;
+      const parsedReset = parseResetTime(lim.session_reset);
+      if (parsedReset != null) {
+        claudeResetTargetMs = parsedReset;
+        tickClaudeEvaTimer();
+      } else {
+        claudeResetTargetMs = null;
+        $('t-claude').innerHTML = `${sPct}%<span class="ms"> 5h</span>`;
+      }
       $('row-claude').style.setProperty('--c', sPct > 80 ? '#ff2a1f' : sPct > 50 ? '#ffd400' : '#25f2b4');
       $('b-claude').style.width = Math.max(sPct > 0 ? 4 : 0, sPct).toFixed(1) + '%';
       $('k-claude').innerHTML = `5h ${sPct}% • 7d ${wPct != null ? wPct + '%' : '?'} <small>click to refresh</small>`;
     } else {
+      claudeResetTargetMs = null;
       cPct = Math.min(100, (cRuns / 20) * 100);
       $('claude-sub').textContent = (lim && lim.error) ? `${cRuns} runs • /usage err` : `${cRuns} runs • ${cTurns} turns`;
       $('t-claude').innerHTML = `$${cCost.toFixed(2)}<span class="ms"> est</span>`;
@@ -3657,12 +3711,15 @@ if (window.MAGI_BRIDGE.isTauri) {
   loadModelSelector();
   pollDiagnostics();
   setInterval(pollDiagnostics, 3000);
+  setInterval(tickClaudeEvaTimer, 50);
   appendBalthasarMsg('sys', 'BALTHASAR • 1', 'Local coordinator online. Chat here to flesh out your idea, or click "Plan & Delegate" to split it into a delegation tree.');
   termLog('MAGI', 'IPC', 'connected to live Tauri backend', 'ok');
 } else {
   setMagiScene('conditional');
   loadModelSelector();
   pollDiagnostics();
+  claudeResetTargetMs = Date.now() + (2 * 3600 + 20 * 60 + 36) * 1000;
+  setInterval(tickClaudeEvaTimer, 50);
   appendBalthasarMsg('sys', 'BALTHASAR • 1 (DEMO)', 'Browser demo mode. Type below to test chat or click "Plan & Delegate" to spawn a simulated tree.');
   launchTask(true);
 }
