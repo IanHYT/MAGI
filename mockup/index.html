@@ -117,7 +117,7 @@ function render() {
   r.style.color = r.style.borderColor = col;
   r.className = 'response' + (pending ? ' flicker' : '');
   document.getElementById('response-inner').textContent = txt;
-  document.getElementById('status').innerHTML = ['CODE:473','TASK:#2_REFACTOR_PARSER','BRANCH:agent/claude-2','TURNS:4/10  PINGPONG:1/3','GATE:HUMAN_MERGE  PRIORITY:AAA'].map(t=>`<div>${t}</div>`).join('');
+  document.getElementById('status').innerHTML = ['CODE:473','TASK:#2_REFACTOR_PARSER','BRANCH:agent/claude-2','TURNS:4/10  PINGPONG:1/3','GATE:HUMAN_MERGE','PRIORITY:AAA'].map(t=>`<div>${t}</div>`).join('');
   document.getElementById('modals').innerHTML = Object.entries(AGENTS).map(([k,a]) => {
     const [st,msg] = s ? s[k] : ['info','deliberating…'];
     return `<div class="modal" id="m-${k}"><div class="modal-header"><div class="modal-title">${a.label} // ${a.role}</div><div class="close" data-close="${k}">X</div></div>
