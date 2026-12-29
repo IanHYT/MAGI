@@ -48,10 +48,19 @@ body { margin:15px; font-family:'Lucida Console',monospace; }
 .demo { margin-top:10px; display:flex; gap:8px; flex-wrap:wrap; }
 .demo button { background:#1f1203; border:2px solid #ff8d00; color:#ff8d00; font-family:inherit; padding:4px 10px; cursor:pointer; }
 .demo button:hover { background:#ff8d00; color:#000; }
+.demo button.backup-on { background:#ffd400; border-color:#ffd400; color:#000; font-weight:bold; }
+.power-banner { display:none; margin-bottom:10px; padding:8px 12px; border:2px solid #ffd400; color:#ffd400; font-weight:bold; letter-spacing:.08em; text-align:center;
+  background:repeating-linear-gradient(45deg,#2a2100 0 12px,#000 12px 24px); }
+.power-banner.on { display:block; animation:bannerPulse 1.4s ease-in-out infinite; }
+@keyframes bannerPulse { 50% { border-color:#ff8d00; color:#ff8d00; } }
+.system.backup-mode { border-color:#ffd400; }
+.system.backup-mode .magi { border-color:#ffd400; }
+.system.backup-mode .wise-man, .system.backup-mode .connection { background:#ffd400; }
 </style>
 </head>
 <body>
-<div class="system">
+<div class="system" id="system">
+  <div class="power-banner" id="power-banner"></div>
   <div class="magi" id="magi">
     <div class="connection casper-balthasar"></div>
     <div class="connection casper-melchior"></div>
@@ -75,6 +84,8 @@ body { margin:15px; font-family:'Lucida Console',monospace; }
     <button data-d="no">veto</button>
     <button data-d="error">agent error</button>
     <button data-d="pending">deliberating…</button>
+    <button id="toggle-backup">route backup power</button>
+    <button id="sim-limit">simulate limit hit</button>
   </div>
   <div id="modals"></div>
 </div>
@@ -95,32 +106,51 @@ const SCENES = {
   error:{ melchior:['yes','LGTM'], balthasar:['error','timeout after 300s'], casper:['yes','safe'] },
   pending:null,
 };
+const BACKUP_ROLES = {
+  melchior:  'BACKUP: GROQ',
+  balthasar: 'BACKUP: OPENROUTER',
+  casper:    'LOCAL LLM (OLLAMA)',
+};
 let scene = 'pending';
+let backup = false;
+let backupReason = '';
+let switching = false;
 function render() {
   const s = SCENES[scene];
-  const pending = !s;
+  const pending = !s || switching;
+  const sys = document.getElementById('system');
+  const banner = document.getElementById('power-banner');
+  const toggleBtn = document.getElementById('toggle-backup');
+  sys.classList.toggle('backup-mode', backup);
+  banner.classList.toggle('on', backup);
+  banner.textContent = backup ? `ROUTING TO BACKUP POWER // ${backupReason}` : '';
+  toggleBtn.classList.toggle('backup-on', backup);
+  toggleBtn.textContent = backup ? 'restore primary power' : 'route backup power';
   let verdict = 'info';
   if (s) {
     const st = Object.values(s).map(v => v[0]);
     verdict = st.includes('error') ? 'error' : st.includes('no') ? 'no' : st.includes('conditional') ? 'conditional' : 'yes';
   }
   for (const [k,a] of Object.entries(AGENTS)) {
+    const role = backup ? BACKUP_ROLES[k] : a.role;
     const el = document.getElementById('in-'+k);
     const st = s ? s[k][0] : 'info';
     el.style.background = COLOR[st];
     el.style.color = st === 'error' ? '#ff8d00' : '#000';
     el.className = 'inner' + (pending ? ' flicker' : '');
-    el.innerHTML = `${a.label} • ${a.n}<small>${a.role}</small>`;
+    el.innerHTML = `${a.label} • ${a.n}<small>${role}</small>`;
   }
   const [txt,col] = VERDICT[verdict];
   const r = document.getElementById('response');
   r.style.color = r.style.borderColor = col;
   r.className = 'response' + (pending ? ' flicker' : '');
   document.getElementById('response-inner').textContent = txt;
-  document.getElementById('status').innerHTML = ['CODE:473','TASK:#2_REFACTOR_PARSER','BRANCH:agent/claude-2','TURNS:4/10  PINGPONG:1/3','GATE:HUMAN_MERGE','PRIORITY:AAA'].map(t=>`<div>${t}</div>`).join('');
+  const pwr = backup ? 'POWER:BACKUP' : 'POWER:PRIMARY';
+  document.getElementById('status').innerHTML = ['CODE:473','TASK:#2_REFACTOR_PARSER','BRANCH:agent/claude-2','TURNS:4/10  PINGPONG:1/3',pwr,'GATE:HUMAN_MERGE'].map(t=>`<div>${t}</div>`).join('');
   document.getElementById('modals').innerHTML = Object.entries(AGENTS).map(([k,a]) => {
+    const role = backup ? BACKUP_ROLES[k] : a.role;
     const [st,msg] = s ? s[k] : ['info','deliberating…'];
-    return `<div class="modal" id="m-${k}"><div class="modal-header"><div class="modal-title">${a.label} // ${a.role}</div><div class="close" data-close="${k}">X</div></div>
+    return `<div class="modal" id="m-${k}"><div class="modal-header"><div class="modal-title">${a.label} // ${role}</div><div class="close" data-close="${k}">X</div></div>
       <div class="modal-body"><div>task:</div><div>${document.getElementById('task').value}</div><div>status:</div><div>${st}</div><div>verdict:</div><div>${msg}</div><div>duty:</div><div>${a.note}</div></div></div>`;
   }).join('');
 }
@@ -129,6 +159,21 @@ document.addEventListener('click', e => {
   if (e.target.dataset.close) document.getElementById('m-'+e.target.dataset.close).classList.remove('open');
   if (e.target.dataset.d) { scene = e.target.dataset.d; render(); }
   if (e.target.id === 'submit') { scene = 'pending'; render(); setTimeout(() => { scene = 'conditional'; render(); }, 2500); }
+  if (e.target.id === 'toggle-backup') {
+    backup = !backup;
+    backupReason = backup ? 'MANUAL FAILOVER' : '';
+    render();
+  }
+  if (e.target.id === 'sim-limit') {
+    switching = true;
+    render();
+    setTimeout(() => {
+      switching = false;
+      backup = true;
+      backupReason = 'CLAUDE HIT LIMIT — ROUTING TO BACKUP POWER';
+      render();
+    }, 1200);
+  }
 });
 render();
 </script>

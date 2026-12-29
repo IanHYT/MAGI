@@ -8,8 +8,15 @@ from pathlib import Path
 from typing import Awaitable, Callable
 
 from mcp_server.db import MAX_TURNS, Store
-from runners.base import Runner, mcp_servers_json
+from runners.base import RunResult, Runner, mcp_servers_json
 from worktree.manager import WorktreeManager
+
+LIMIT_MARKERS = ("rate limit", "rate_limit", "429", "quota", "usage limit", "limit reached", "overloaded")
+
+
+def _hit_limit(res: RunResult) -> bool:
+    haystack = (res.stderr + "\n" + res.text).lower()
+    return any(marker in haystack for marker in LIMIT_MARKERS)
 
 SRC_DIR = Path(__file__).resolve().parents[1]
 MAX_ROUNDS = 5  # resume cycles per task (each follows a user decision), circuit breaker on top of MAX_TURNS
@@ -45,6 +52,11 @@ class Orchestrator:
             self.say("warn", f"removed stale worktree dir {p}")
 
     async def run_task(self, task_id: int, agent: str) -> dict:
+        if agent in ("claude", "antigravity") and await self.store.get_power_mode() == "low_power":
+            raise RuntimeError(
+                "LOW POWER MODE active: paid runners (claude, antigravity) are locked. "
+                "Run 'harness power normal' to unlock."
+            )
         runner = self.runners[agent]
         claimed = await self.store.claim_task(task_id, agent)
         if not claimed["ok"]:
@@ -64,6 +76,12 @@ class Orchestrator:
                                    resume=session, timeout=self.timeout)
             session = res.session_id or session
             task = await self.store.get_task(task_id)
+            if not res.ok and _hit_limit(res):
+                await self.store.set_power_mode("low_power")
+                self.say("warn", f"ROUTING TO BACKUP POWER: {agent} hit quota/rate limit — switched to low_power mode")
+                if task["status"] == "in_progress":
+                    await self.store.block_task(task_id, agent, f"{agent} hit limit; routed to backup power")
+                break
             if task["status"] == "in_progress":  # agent stopped without reporting: don't leave it dangling
                 why = "timed out" if res.timed_out else f"exited without finishing (code {res.returncode}) {res.stderr[-300:]}"
                 await self.store.block_task(task_id, agent, why)

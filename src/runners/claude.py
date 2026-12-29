@@ -7,7 +7,7 @@ from pathlib import Path
 from .base import OnEvent, RunResult, Runner, parse_json_line, stream_process
 
 # Whitelist instead of bypassing permissions: edits + git/test shells + our harness MCP tools only.
-DEFAULT_ALLOWED = ["Read", "Edit", "Write", "Glob", "Grep", "Bash(git:*)", "Bash(python:*)", "Bash(pytest:*)", "mcp__harness"]
+DEFAULT_ALLOWED = ["Read", "Edit", "Write", "Glob", "Grep", "Bash(git:*)", "Bash(python:*)", "Bash(py:*)", "Bash(pytest:*)", "mcp__harness"]
 
 
 class ClaudeRunner(Runner):

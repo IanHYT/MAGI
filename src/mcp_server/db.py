@@ -51,6 +51,10 @@ CREATE TABLE IF NOT EXISTS messages (
   created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
 );
 CREATE INDEX IF NOT EXISTS idx_messages_inbox ON messages(to_agent, read_at);
+CREATE TABLE IF NOT EXISTS meta (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS agent_runs (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   task_id INTEGER REFERENCES tasks(id),
@@ -132,6 +136,25 @@ class Store:
     async def get_task(self, task_id: int) -> dict | None:
         async def fn(db):
             return await _task(db, task_id)
+        return await self._tx(fn)
+
+    async def get_power_mode(self) -> str:
+        async def fn(db):
+            cur = await db.execute("SELECT value FROM meta WHERE key='power_mode'")
+            row = await cur.fetchone()
+            return row[0] if row else "normal"
+        return await self._tx(fn)
+
+    async def set_power_mode(self, mode: str) -> str:
+        if mode not in ("normal", "low_power"):
+            raise ValueError("power mode must be 'normal' or 'low_power'")
+        async def fn(db):
+            await db.execute(
+                "INSERT INTO meta(key, value) VALUES ('power_mode', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (mode,),
+            )
+            return mode
         return await self._tx(fn)
 
     async def claim_task(self, task_id: int, agent_id: str) -> dict:
