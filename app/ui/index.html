@@ -1525,7 +1525,8 @@
     animation: none;
   }
   body.theme-normal button,
-  body.theme-normal #b-model-select {
+  body.theme-normal #b-model-select,
+  body.theme-normal #repo-recent {
     background: #262626;
     border: 1px solid #3d3d3d;
     border-radius: 7px;
@@ -1756,6 +1757,7 @@
     <div class="tb-task-wrap">
       <span>REPO:</span>
       <input id="repo-input" placeholder="C:\path\to\project" style="width:270px" autocomplete="off">
+      <select id="repo-recent" title="Switch to a recent repository" style="max-width:155px;background:#0a0600;color:var(--amber);border:1px solid var(--amber);font:inherit;font-size:11px;padding:3px 6px;"><option value="">Recent…</option></select>
       <button id="btn-browse-repo">Browse…</button>
       <button id="btn-set-repo">Set Repo</button>
     </div>
@@ -2202,6 +2204,7 @@ function sendChat() {
     const k = drawerTarget.ref;
     magiSay(k, 'you: ' + val, 'you');
     setTheme(currentTheme);
+renderRecentRepos();
 
 if (window.MAGI_BRIDGE.isTauri) {
       const toAgent = k === 'balthasar' ? 'local' : k === 'melchior' ? 'claude' : 'antigravity';
@@ -2778,6 +2781,7 @@ $('b-chat-in').addEventListener('keydown', e => {
 $('btn-backup').addEventListener('click', async () => {
   const nextBackup = !magiBackup;
   setTheme(currentTheme);
+renderRecentRepos();
 
 if (window.MAGI_BRIDGE.isTauri) {
     try {
@@ -2801,16 +2805,54 @@ $('btn-refresh').addEventListener('click', () => {
   pollDiagnostics();
 });
 
+const RECENT_REPOS_KEY = 'magi_recent_repos';
+
+function loadRecentRepos() {
+  try {
+    const raw = localStorage.getItem(RECENT_REPOS_KEY);
+    const arr = raw ? JSON.parse(raw) : [];
+    return Array.isArray(arr) ? arr.filter(p => typeof p === 'string' && p.trim()) : [];
+  } catch (_) {
+    return [];
+  }
+}
+
+function renderRecentRepos() {
+  const sel = $('repo-recent');
+  if (!sel) return;
+  const list = loadRecentRepos();
+  sel.innerHTML = '<option value="">Recent…</option>' + list.map(p => {
+    const parts = p.replace(/[\\/]+$/, '').split(/[\\/]/);
+    const base = parts[parts.length - 1] || p;
+    const parent = parts.length > 1 ? parts[parts.length - 2] : '';
+    const label = parent ? `${base} (${parent})` : base;
+    return `<option value="${escapeHtml(p)}" title="${escapeHtml(p)}">${escapeHtml(label)}</option>`;
+  }).join('');
+}
+
+function rememberRecentRepo(path) {
+  const clean = (path || '').trim();
+  if (!clean) return;
+  const norm = clean.toLowerCase();
+  const next = [clean, ...loadRecentRepos().filter(p => p.trim().toLowerCase() !== norm)].slice(0, 8);
+  try {
+    localStorage.setItem(RECENT_REPOS_KEY, JSON.stringify(next));
+  } catch (_) {}
+  renderRecentRepos();
+}
+
 async function applyRepoPath() {
   const input = $('repo-input');
   const path = input ? input.value.trim() : '';
   if (!path) return;
   if (!window.MAGI_BRIDGE.isTauri) {
+    rememberRecentRepo(path);
     termLog('MAGI', 'REPO', 'repo switching requires the desktop app', 'warn');
     return;
   }
   try {
     await window.MAGI_BRIDGE.invoke('set_repo', { path });
+    rememberRecentRepo(path);
     LIVE_LOGS.clear();
     LIVE_PROMPTS.clear();
     LIVE_ACTIVITY.clear();
@@ -2972,6 +3014,13 @@ $('d-log').addEventListener('click', async (e) => {
 $('btn-set-repo').addEventListener('click', applyRepoPath);
 $('repo-input').addEventListener('keydown', e => {
   if (e.key === 'Enter') applyRepoPath();
+});
+$('repo-recent').addEventListener('change', async e => {
+  const val = e.target.value;
+  e.target.value = '';
+  if (!val) return;
+  $('repo-input').value = val;
+  await applyRepoPath();
 });
 
 // ==================== DELEGATION TREES ====================
@@ -3606,6 +3655,7 @@ function applyLiveState(state) {
     if (ri && document.activeElement !== ri) {
       ri.value = state.repo;
     }
+    rememberRecentRepo(state.repo);
   }
   if (Array.isArray(state.branches)) {
     LIVE_BRANCHES = state.branches;
@@ -3685,6 +3735,7 @@ async function loadModelSelector() {
   let models = ['qwen3.6:35b-a3b-coding', 'qwen2.5-coder:7b', 'deepseek-v4-flash:cloud'];
   let selected = models[0];
   setTheme(currentTheme);
+renderRecentRepos();
 
 if (window.MAGI_BRIDGE.isTauri) {
     try {
@@ -3698,6 +3749,7 @@ if (window.MAGI_BRIDGE.isTauri) {
   sel.onchange = async () => {
     const model = sel.value;
     setTheme(currentTheme);
+renderRecentRepos();
 
 if (window.MAGI_BRIDGE.isTauri) {
       try {
@@ -3713,6 +3765,7 @@ if (window.MAGI_BRIDGE.isTauri) {
 }
 
 setTheme(currentTheme);
+renderRecentRepos();
 
 if (window.MAGI_BRIDGE.isTauri) {
   window.MAGI_BRIDGE.onEvent('magi://state', (payload) => applyLiveState(payload));
