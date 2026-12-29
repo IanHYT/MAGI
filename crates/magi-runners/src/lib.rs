@@ -5,8 +5,8 @@ pub mod claude;
 
 pub use antigravity::{gemini_model_for_strength, AntigravityRunner};
 pub use backup_power::{
-    default_providers, load_providers, BackupPowerError, BackupPowerRouter, ChatMessage, Provider,
-    Subtask,
+    default_providers, ensure_test_suite_subtask, extract_json_array, load_providers,
+    BackupPowerError, BackupPowerRouter, ChatMessage, Provider, Subtask,
 };
 pub use base::{
     hit_limit, mcp_servers_json, parse_json_line, stream_process, OnEvent, RunResult, Runner,

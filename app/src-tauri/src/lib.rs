@@ -442,6 +442,13 @@ fn list_git_branches(repo: &Path) -> Vec<Value> {
         .collect()
 }
 
+fn coordinator_mode(store: &Store) -> String {
+    match store.get_meta("coordinator_mode").ok().flatten().as_deref() {
+        Some("claude") => "claude".to_string(),
+        _ => "local".to_string(),
+    }
+}
+
 fn auto_codegraph_enabled(store: &Store) -> bool {
     store
         .get_meta("auto_codegraph")
@@ -579,6 +586,7 @@ fn state_snapshot(
     Ok(json!({
         "repo": repo.to_string_lossy(),
         "power_mode": power_mode,
+        "coordinator_mode": coordinator_mode(store),
         "ollama_model": ollama_model,
         "codegraph_indexed": repo.join(".codegraph").exists(),
         "auto_codegraph": auto_codegraph_enabled(store),
@@ -1820,12 +1828,111 @@ fn build_balthasar_system_prompt(
 }
 
 #[tauri::command]
+fn set_coordinator_mode(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    mode: String,
+) -> Result<Value, String> {
+    let normalized = match mode.trim().to_lowercase().as_str() {
+        "claude" => "claude",
+        "local" => "local",
+        other => return Err(format!("invalid coordinator_mode: {other} (expected 'local' or 'claude')")),
+    };
+    let (repo, _db, store) = state.ctx_clone()?;
+    store
+        .set_meta("coordinator_mode", normalized)
+        .map_err(|e| e.to_string())?;
+    let _ = app.emit(
+        "magi://log",
+        json!({
+            "level": "info",
+            "lvl": "ok",
+            "agent": "BALTHASAR • 1",
+            "title": "MODE",
+            "msg": format!("coordinator switched to {}", if normalized == "claude" { "CLAUDE CODE" } else { "LOCAL (OLLAMA)" }),
+        }),
+    );
+    emit_state(&app, &repo, &store, &state.usage);
+    Ok(json!({ "ok": true, "coordinator_mode": normalized }))
+}
+
+async fn run_claude_text(
+    prompt: &str,
+    model: &str,
+    timeout_secs: u64,
+    usage: &Arc<std::sync::Mutex<UsageStats>>,
+) -> Option<String> {
+    let out_of_quota = usage
+        .lock()
+        .ok()
+        .and_then(|g| g.claude_limits.clone())
+        .map(|l| l.session_pct == Some(100) || l.week_pct == Some(100))
+        .unwrap_or(false);
+    if out_of_quota {
+        return None;
+    }
+
+    let mut cmd = tokio::process::Command::new("claude");
+    cmd.args(["-p", prompt, "--model", model, "--output-format", "text"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
+
+    let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(timeout_secs), cmd.output()).await
+    else {
+        return None;
+    };
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let stderr_low = String::from_utf8_lossy(&out.stderr).to_lowercase();
+    let out_low = stdout.to_lowercase();
+    let hit_limit = ["rate limit", "quota", "overloaded", "limit reached", "hit your limit"]
+        .iter()
+        .any(|kw| stderr_low.contains(kw) || out_low.contains(kw));
+    if out.status.success() && !stdout.is_empty() && !hit_limit {
+        spawn_claude_usage_refresh(Arc::clone(usage));
+        Some(stdout)
+    } else {
+        None
+    }
+}
+
+#[tauri::command]
 async fn local_chat(
     state: State<'_, AppState>,
     messages: Vec<magi_runners::ChatMessage>,
 ) -> Result<Value, String> {
     let (repo, _db, store) = state.ctx_clone()?;
     let system = build_balthasar_system_prompt(&repo, &store, &messages);
+    if coordinator_mode(&store) == "claude" {
+        let mut prompt = system.clone();
+        prompt.push_str("\n\nConversation:\n");
+        for m in &messages {
+            prompt.push_str(&format!("{}: {}\n", m.role.to_uppercase(), m.content));
+        }
+        prompt.push_str("\nAnswer the user concisely and directly.");
+        if let Some(reply) = run_claude_text(&prompt, "sonnet", 120, &state.usage).await {
+            return Ok(json!({
+                "ok": true,
+                "provider": "CLAUDE (SONNET)",
+                "reply": reply,
+                "truncated": false,
+            }));
+        }
+        let router = BackupPowerRouter::new(Some(resolve_providers(&repo, &store)));
+        let (_provider, reply, truncated) = router
+            .chat_with_options(&messages, Some(&system), 4096, Duration::from_secs(300), Some(false))
+            .await
+            .map_err(|e| e.to_string())?;
+        return Ok(json!({
+            "ok": true,
+            "provider": "OMEGA FAILSAFE (LOCAL NO-THINK)",
+            "reply": reply,
+            "failsafe": true,
+            "truncated": truncated,
+        }));
+    }
     let router = BackupPowerRouter::new(Some(resolve_providers(&repo, &store)));
     let (provider, reply, truncated) = router
         .chat_with_options(&messages, Some(&system), 4096, Duration::from_secs(300), None)
@@ -1847,48 +1954,21 @@ async fn escalate_haiku(
     let (repo, _db, store) = state.ctx_clone()?;
     let system = build_balthasar_system_prompt(&repo, &store, &messages);
 
-    let out_of_quota = state
-        .usage
-        .lock()
-        .ok()
-        .and_then(|g| g.claude_limits.clone())
-        .map(|l| l.session_pct == Some(100) || l.week_pct == Some(100))
-        .unwrap_or(false);
+    let mut prompt = system.clone();
+    prompt.push_str("\n\nConversation:\n");
+    for m in &messages {
+        prompt.push_str(&format!("{}: {}\n", m.role.to_uppercase(), m.content));
+    }
+    prompt.push_str("\nAnswer the user concisely and directly.");
 
-    if !out_of_quota {
-        let mut prompt = system.clone();
-        prompt.push_str("\n\nConversation:\n");
-        for m in &messages {
-            prompt.push_str(&format!("{}: {}\n", m.role.to_uppercase(), m.content));
-        }
-        prompt.push_str("\nAnswer the user concisely and directly.");
-
-        let mut cmd = tokio::process::Command::new("claude");
-        cmd.args(["-p", &prompt, "--model", "haiku", "--output-format", "text"])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped());
-        #[cfg(windows)]
-        cmd.creation_flags(0x0800_0000);
-
-        if let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(90), cmd.output()).await {
-            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            let stderr_low = String::from_utf8_lossy(&out.stderr).to_lowercase();
-            let out_low = stdout.to_lowercase();
-            let hit_limit = ["rate limit", "quota", "overloaded", "limit reached", "hit your limit"]
-                .iter()
-                .any(|kw| stderr_low.contains(kw) || out_low.contains(kw));
-            if out.status.success() && !stdout.is_empty() && !hit_limit {
-                spawn_claude_usage_refresh(Arc::clone(&state.usage));
-                return Ok(json!({
-                    "ok": true,
-                    "provider": "HAIKU",
-                    "reply": stdout,
-                    "failsafe": false,
-                    "truncated": false,
-                }));
-            }
-        }
+    if let Some(reply) = run_claude_text(&prompt, "haiku", 90, &state.usage).await {
+        return Ok(json!({
+            "ok": true,
+            "provider": "HAIKU",
+            "reply": reply,
+            "failsafe": false,
+            "truncated": false,
+        }));
     }
 
     // Omega Failsafe: Claude out of quota or unavailable -> local Ollama with thinking OFF
@@ -1913,8 +1993,30 @@ async fn plan_goal(
     goal: String,
 ) -> Result<Value, String> {
     let (repo, db_path, store) = state.ctx_clone()?;
-    let router = BackupPowerRouter::new(Some(resolve_providers(&repo, &store)));
-    let (provider, specs) = router.decompose(&goal).await.map_err(|e| e.to_string())?;
+    let mut claude_plan: Option<(String, Vec<magi_runners::Subtask>)> = None;
+    if coordinator_mode(&store) == "claude" {
+        let decomp_prompt = format!(
+            "You are BALTHASAR-1, the router for a multi-agent coding harness. \
+            If the user message is casual conversation, a greeting, or a simple question needing NO code changes or subagents, reply ONLY with []. \
+            Otherwise, break the coding/build goal into at most 4 implementation subtasks (assigned to 'claude') \
+            plus 1 final test-suite & verification subtask (assigned to 'antigravity'), replying ONLY with a JSON array \
+            of objects having keys: 'title' (string), 'description' (string), \
+            'agent' ('claude', 'antigravity', or 'local'), and 'strength' ('light', 'medium', or 'heavy').\n\nGoal: {goal}"
+        );
+        if let Some(raw) = run_claude_text(&decomp_prompt, "sonnet", 120, &state.usage).await {
+            if let Ok(mut parsed) = magi_runners::extract_json_array(&raw) {
+                magi_runners::ensure_test_suite_subtask(&goal, &mut parsed);
+                claude_plan = Some(("claude-sonnet".to_string(), parsed));
+            }
+        }
+    }
+    let (provider, specs) = match claude_plan {
+        Some(p) => p,
+        None => {
+            let router = BackupPowerRouter::new(Some(resolve_providers(&repo, &store)));
+            router.decompose(&goal).await.map_err(|e| e.to_string())?
+        }
+    };
 
     if specs.is_empty() {
         let _ = app.emit(
@@ -2159,6 +2261,7 @@ pub fn run() {
             read_magi_md,
             save_magi_md,
             set_auto_codegraph,
+            set_coordinator_mode,
             index_codegraph,
             run_repo_preview,
             local_chat,

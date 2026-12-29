@@ -1768,8 +1768,11 @@
   <section class="workspace-split">
     <div id="balthasar-pane">
       <div class="b-head">
-        <span>BALTHASAR • 1 // LOCAL LLM</span>
-        <select id="b-model-select" title="Select local Ollama model"></select>
+        <span id="b-head-title">BALTHASAR • 1 // LOCAL LLM</span>
+        <div style="display:flex;gap:4px;align-items:center">
+          <button id="btn-coord-mode" title="Switch coordinator between Local LLM and Claude Code" style="font-size:9px;padding:2px 6px;">Mode: Local</button>
+          <select id="b-model-select" title="Select local Ollama model"></select>
+        </div>
       </div>
       <div id="b-chat-log"></div>
       <div class="b-composer">
@@ -2026,6 +2029,13 @@ function refreshDrawer() {
         <div class="setting-row">
           <button data-set-power="normal" class="${!magiBackup ? 'active-demo' : ''}">Normal</button>
           <button data-set-power="low_power" class="${magiBackup ? 'active-demo' : ''}">Backup / Low Power</button>
+        </div>
+      </div>
+      <div class="setting-group">
+        <div class="setting-label">COORDINATOR (BALTHASAR CHAT)</div>
+        <div class="setting-row">
+          <button data-set-coord="local" class="${coordinatorMode === 'local' ? 'active-demo' : ''}">Local (Ollama)</button>
+          <button data-set-coord="claude" class="${coordinatorMode === 'claude' ? 'active-demo' : ''}">Claude + Antigrav</button>
         </div>
       </div>
       <div class="setting-group">
@@ -3069,6 +3079,11 @@ $('d-log').addEventListener('click', async (e) => {
     termLog('MAGI', 'THEME', `switched to ${th === 'normal' ? 'Normal Mode' : 'LARP Mode'}`, 'ok');
     return;
   }
+  const cm = e.target.dataset.setCoord;
+  if (cm === 'local' || cm === 'claude') {
+    await applyCoordinatorMode(cm);
+    return;
+  }
   const ag = e.target.dataset.setAutograph;
   if (ag === 'true' || ag === 'false') {
     const enabled = ag === 'true';
@@ -3100,6 +3115,39 @@ $('d-log').addEventListener('click', async (e) => {
     }
     if (drawerTarget && drawerTarget.kind === 'settings') refreshDrawer();
   }
+});
+
+let coordinatorMode = 'local';
+
+function renderCoordinatorMode() {
+  const isClaude = coordinatorMode === 'claude';
+  const titleEl = $('b-head-title');
+  const btn = $('btn-coord-mode');
+  const sel = $('b-model-select');
+  if (titleEl) titleEl.textContent = isClaude ? 'BALTHASAR • 1 // CLAUDE CODE' : 'BALTHASAR • 1 // LOCAL LLM';
+  if (btn) {
+    btn.textContent = isClaude ? 'Mode: Claude' : 'Mode: Local';
+    btn.classList.toggle('active-demo', isClaude);
+  }
+  if (sel) sel.style.display = isClaude ? 'none' : '';
+  if (drawerTarget && drawerTarget.kind === 'settings') refreshDrawer();
+}
+
+async function applyCoordinatorMode(mode) {
+  coordinatorMode = mode === 'claude' ? 'claude' : 'local';
+  renderCoordinatorMode();
+  if (window.MAGI_BRIDGE.isTauri) {
+    try {
+      await window.MAGI_BRIDGE.invoke('set_coordinator_mode', { mode: coordinatorMode });
+      await syncLiveState();
+    } catch (err) {
+      termLog('BALTHASAR • 1', 'ERR', 'set_coordinator_mode failed: ' + err, 'err');
+    }
+  }
+}
+
+$('btn-coord-mode').addEventListener('click', () => {
+  applyCoordinatorMode(coordinatorMode === 'claude' ? 'local' : 'claude');
 });
 
 $('btn-run-preview').addEventListener('click', async () => {
@@ -3792,6 +3840,10 @@ function applyLiveState(state) {
     const bb = $('btn-branches');
     if (bb) bb.textContent = `Branches (${LIVE_BRANCHES.length})`;
     if (drawerTarget && drawerTarget.kind === 'branches') refreshDrawer();
+  }
+  if (state.coordinator_mode === 'local' || state.coordinator_mode === 'claude') {
+    coordinatorMode = state.coordinator_mode;
+    renderCoordinatorMode();
   }
   if (typeof state.auto_codegraph === 'boolean') {
     autoCodegraph = state.auto_codegraph;

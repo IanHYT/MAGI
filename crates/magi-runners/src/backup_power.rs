@@ -168,7 +168,34 @@ fn strip_think_tags(text: &str) -> String {
     open_re.replace_all(&without_closed, "").trim().to_string()
 }
 
-pub(crate) fn extract_json_array(text: &str) -> Result<Vec<Subtask>, BackupPowerError> {
+pub fn ensure_test_suite_subtask(goal: &str, subtasks: &mut Vec<Subtask>) {
+    if subtasks.is_empty() {
+        return;
+    }
+    let has_agy_test = subtasks.iter().any(|s| {
+        let title = s.title.to_lowercase();
+        s.agent == "antigravity"
+            && (title.contains("test")
+                || title.contains("verify")
+                || title.contains("check")
+                || title.contains("review"))
+    });
+    if !has_agy_test {
+        if subtasks.len() >= 5 {
+            subtasks.truncate(4);
+        }
+        subtasks.push(Subtask {
+            title: "Build test suite & verify changes".to_string(),
+            description: format!(
+                "Create and run a test suite verifying all changes for: {goal}. Check syntax, core behavior, and edge cases; report pass/fail with evidence."
+            ),
+            agent: "antigravity".to_string(),
+            strength: "medium".to_string(),
+        });
+    }
+}
+
+pub fn extract_json_array(text: &str) -> Result<Vec<Subtask>, BackupPowerError> {
     let mut cleaned = strip_think_tags(text);
     let fence_re = RegexBuilder::new(r"```(?:json)?\s*(.*?)```")
         .dot_matches_new_line(true)
@@ -462,7 +489,7 @@ impl BackupPowerRouter {
         Err(BackupPowerError::AllFailed(errors.join("; ")))
     }
 
-    pub async fn decompose(&self, goal: &str) -> Result<(String, Vec<Subtask>), BackupPowerError> {
+        pub async fn decompose(&self, goal: &str) -> Result<(String, Vec<Subtask>), BackupPowerError> {
         let system = "You are BALTHASAR-1, the router for a multi-agent coding harness. \
             If the user message is casual conversation, a greeting (e.g. 'what's up', 'hi', 'thanks'), \
             or a simple question that needs NO code changes or subagents, reply ONLY with []. \
@@ -478,26 +505,7 @@ impl BackupPowerRouter {
             .chat(&messages, Some(system), 2048, Duration::from_secs(300))
             .await?;
         let mut subtasks = extract_json_array(&text)?;
-        if !subtasks.is_empty() {
-            let has_agy_test = subtasks.iter().any(|s| {
-                let title = s.title.to_lowercase();
-                s.agent == "antigravity"
-                    && (title.contains("test") || title.contains("verify") || title.contains("check") || title.contains("review"))
-            });
-            if !has_agy_test {
-                if subtasks.len() >= 5 {
-                    subtasks.truncate(4);
-                }
-                subtasks.push(Subtask {
-                    title: "Build test suite & verify changes".to_string(),
-                    description: format!(
-                        "Create and run a test suite verifying all changes for: {goal}. Check syntax, core behavior, and edge cases; report pass/fail with evidence."
-                    ),
-                    agent: "antigravity".to_string(),
-                    strength: "medium".to_string(),
-                });
-            }
-        }
+        ensure_test_suite_subtask(goal, &mut subtasks);
         Ok((provider_name, subtasks))
     }
 
