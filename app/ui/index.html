@@ -1980,9 +1980,147 @@
     color: #9ec5e5;
     text-shadow: none;
   }
+
+  /* ================= MAGI BOOT / LOADING SCREEN ================= */
+  #boot-screen {
+    position: fixed;
+    inset: 0;
+    z-index: 9999;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: #000;
+    pointer-events: all;
+    transition: opacity .35s ease;
+  }
+  #boot-screen.boot-done {
+    opacity: 0;
+    pointer-events: none;
+  }
+  #boot-frame {
+    width: min(560px, 92vw);
+    border: 3px solid var(--amber);
+    padding: 10px;
+    background: repeating-linear-gradient(
+      -45deg,
+      #1a0f00 0 12px,
+      #000 12px 24px
+    );
+    box-shadow: 0 0 36px rgba(255, 141, 0, 0.25);
+  }
+  #boot-inner {
+    background: #050300;
+    border: 2px solid var(--amber);
+    padding: 20px 22px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+  #boot-title {
+    font: bold 20px/1.1 'Lucida Console', monospace;
+    letter-spacing: .12em;
+    color: var(--amber);
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+  }
+  #boot-title small {
+    font-size: 10px;
+    color: var(--mint);
+    letter-spacing: .08em;
+  }
+  #boot-cores {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 8px;
+  }
+  .boot-core {
+    border: 1px solid var(--amber-dim);
+    background: #0c0700;
+    padding: 8px 6px;
+    text-align: center;
+    font-size: 10px;
+    letter-spacing: .06em;
+    transition: border-color .2s, background .2s, color .2s;
+  }
+  .boot-core b {
+    display: block;
+    font-size: 11px;
+    margin-bottom: 3px;
+  }
+  .boot-core .bc-st {
+    font-size: 9px;
+    opacity: .75;
+  }
+  .boot-core.online {
+    border-color: var(--mint);
+    background: #042218;
+    color: var(--mint);
+  }
+  #boot-bar-wrap {
+    height: 16px;
+    border: 2px solid var(--amber);
+    background: #0a0500;
+    padding: 2px;
+  }
+  #boot-bar {
+    height: 100%;
+    width: 0%;
+    background: repeating-linear-gradient(
+      90deg,
+      var(--mint) 0 10px,
+      #0a2b20 10px 13px
+    );
+    transition: width .22s ease;
+  }
+  #boot-log {
+    font-size: 10px;
+    color: var(--amber);
+    opacity: .85;
+    min-height: 14px;
+    letter-spacing: .04em;
+  }
+  body.theme-normal #boot-screen {
+    background: #141414;
+  }
+  body.theme-normal #boot-frame {
+    border: 1px solid #383838;
+    border-radius: 12px;
+    background: #1b1b1b;
+    box-shadow: none;
+  }
+  body.theme-normal #boot-inner {
+    border: none;
+    background: #1b1b1b;
+  }
+  body.theme-normal #boot-bar-wrap {
+    border-color: #444;
+    border-radius: 4px;
+  }
+  body.theme-normal .boot-core {
+    border-radius: 6px;
+  }
 </style>
 </head>
 <body>
+
+  <div id="boot-screen" role="status" aria-live="polite">
+    <div id="boot-frame">
+      <div id="boot-inner">
+        <div id="boot-title">
+          <span>MAGI SYSTEM</span>
+          <small>BOOT // CODE 239</small>
+        </div>
+        <div id="boot-cores">
+          <div class="boot-core" id="bc-balthasar"><b>BALTHASAR • 1</b><span class="bc-st">SYNCING…</span></div>
+          <div class="boot-core" id="bc-melchior"><b>MELCHIOR • 2</b><span class="bc-st">SYNCING…</span></div>
+          <div class="boot-core" id="bc-casper"><b>CASPER • 3</b><span class="bc-st">SYNCING…</span></div>
+        </div>
+        <div id="boot-bar-wrap"><div id="boot-bar"></div></div>
+        <div id="boot-log">INITIALIZING HARNESS SUBSYSTEMS…</div>
+      </div>
+    </div>
+  </div>
 
   <nav id="mode-tabs">
     <div class="tab-group">
@@ -4729,20 +4867,58 @@ setActiveView(initViewParam === 'chat' ? 'chat' : 'harness');
 setTheme(currentTheme);
 renderRecentRepos();
 
+function finishBootScreen() {
+  const bs = $('boot-screen');
+  if (!bs || bs.dataset.done === '1') return;
+  bs.dataset.done = '1';
+  const bar = $('boot-bar');
+  const log = $('boot-log');
+  if (bar) bar.style.width = '100%';
+  if (log) log.textContent = 'ALL SYSTEMS SYNCHRONIZED — MAGI ONLINE';
+  setTimeout(() => {
+    bs.classList.add('boot-done');
+    setTimeout(() => { bs.style.display = 'none'; }, 380);
+  }, 220);
+}
+
+function markBootCore(id, label, pct) {
+  const el = $(id);
+  if (el) {
+    el.classList.add('online');
+    const st = el.querySelector('.bc-st');
+    if (st) st.textContent = 'ONLINE';
+  }
+  const bar = $('boot-bar');
+  const log = $('boot-log');
+  if (bar) bar.style.width = Math.max(parseFloat(bar.style.width) || 0, pct) + '%';
+  if (log && label) log.textContent = label;
+}
+
+function runBootSequence(tasks) {
+  const safety = setTimeout(finishBootScreen, 3500);
+  Promise.allSettled(tasks).finally(() => {
+    clearTimeout(safety);
+    finishBootScreen();
+  });
+}
+
 if (window.MAGI_BRIDGE.isTauri) {
   window.MAGI_BRIDGE.onEvent('magi://state', (payload) => applyLiveState(payload));
   renderMagi();
-  syncLiveState();
-  loadModelSelector();
-  pollDiagnostics();
+  const p1 = Promise.resolve(syncLiveState()).finally(() => markBootCore('bc-balthasar', 'LIVE STATE & REPO SYNCED', 34));
+  const p2 = Promise.resolve(loadModelSelector()).finally(() => markBootCore('bc-melchior', 'MODEL REGISTRY READY', 67));
+  const p3 = Promise.resolve(pollDiagnostics()).finally(() => markBootCore('bc-casper', 'TELEMETRY & QUOTAS ONLINE', 95));
+  runBootSequence([p1, p2, p3]);
   setInterval(pollDiagnostics, 3000);
   setInterval(tickClaudeEvaTimer, 50);
   appendBalthasarMsg('sys', 'BALTHASAR • 1', 'Local coordinator online. Chat here to flesh out your idea, or click "Plan & Delegate" to split it into a delegation tree.');
   termLog('MAGI', 'IPC', 'connected to live Tauri backend', 'ok');
 } else {
   setMagiScene('conditional');
-  loadModelSelector();
-  pollDiagnostics();
+  const p1 = Promise.resolve(loadModelSelector()).then(() => sleep(200)).finally(() => markBootCore('bc-balthasar', 'DEMO MODELS LOADED', 34));
+  const p2 = Promise.resolve(pollDiagnostics()).then(() => sleep(350)).finally(() => markBootCore('bc-melchior', 'DEMO QUOTAS READY', 67));
+  const p3 = sleep(520).finally(() => markBootCore('bc-casper', 'DEMO WORKSPACE READY', 95));
+  runBootSequence([p1, p2, p3]);
   claudeResetTargetMs = Date.now() + (2 * 3600 + 20 * 60 + 36) * 1000;
   setInterval(tickClaudeEvaTimer, 50);
   appendBalthasarMsg('sys', 'BALTHASAR • 1 (DEMO)', 'Browser demo mode. Type below to test chat or click "Plan & Delegate" to spawn a simulated tree.');
