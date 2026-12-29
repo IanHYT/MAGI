@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -14,8 +14,8 @@ use magi_runners::{
 };
 use serde::Serialize;
 use serde_json::{json, Value};
-use sysinfo::System;
-use tauri::{AppHandle, Emitter, State};
+use sysinfo::{ProcessesToUpdate, System};
+use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::{oneshot, Mutex};
 
 const DEFAULT_TIMEOUT_SECS: u64 = 600;
@@ -54,6 +54,7 @@ pub struct AppState {
     pub ctx: Arc<std::sync::Mutex<RepoCtx>>,
     pub pending_ask: Arc<Mutex<HashMap<i64, oneshot::Sender<String>>>>,
     pub running_tasks: Arc<std::sync::Mutex<HashMap<i64, tauri::async_runtime::JoinHandle<()>>>>,
+    pub graph_busy: Arc<std::sync::Mutex<HashSet<PathBuf>>>,
     pub sys: Arc<std::sync::Mutex<System>>,
     pub http: reqwest::Client,
     pub usage: Arc<std::sync::Mutex<UsageStats>>,
@@ -70,6 +71,7 @@ impl AppState {
         let mut sys = System::new();
         sys.refresh_cpu_usage();
         sys.refresh_memory();
+        sys.refresh_processes(ProcessesToUpdate::All, true);
         let http = reqwest::Client::builder()
             .timeout(Duration::from_millis(1500))
             .build()
@@ -83,6 +85,7 @@ impl AppState {
             })),
             pending_ask: Arc::new(Mutex::new(HashMap::new())),
             running_tasks: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            graph_busy: Arc::new(std::sync::Mutex::new(HashSet::new())),
             sys: Arc::new(std::sync::Mutex::new(sys)),
             http,
             usage: Arc::new(std::sync::Mutex::new(UsageStats::default())),
@@ -210,6 +213,105 @@ fn list_git_branches(repo: &Path) -> Vec<Value> {
         .collect()
 }
 
+fn auto_codegraph_enabled(store: &Store) -> bool {
+    store
+        .get_meta("auto_codegraph")
+        .ok()
+        .flatten()
+        .map(|v| v != "false")
+        .unwrap_or(true)
+}
+
+async fn run_codegraph_cmd(repo: PathBuf, action: &'static str) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || -> Result<String, String> {
+        let exe = if cfg!(windows) {
+            "codegraph.cmd"
+        } else {
+            "codegraph"
+        };
+        let mut cmd = std::process::Command::new(exe);
+        cmd.arg(action).current_dir(&repo);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+        }
+        let out = cmd
+            .output()
+            .map_err(|e| format!("failed to run {exe} {action}: {e}"))?;
+        let combined = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        if !out.status.success() {
+            return Err(format!("{exe} {action} failed: {}", combined.trim()));
+        }
+        Ok(combined.trim().to_string())
+    })
+    .await
+    .map_err(|e| format!("codegraph task failed: {e}"))?
+}
+
+fn spawn_codegraph_if_enabled(
+    app: AppHandle,
+    repo: PathBuf,
+    store: Store,
+    usage: Arc<std::sync::Mutex<UsageStats>>,
+    graph_busy: Arc<std::sync::Mutex<HashSet<PathBuf>>>,
+) {
+    if !auto_codegraph_enabled(&store) {
+        return;
+    }
+    if let Ok(mut busy) = graph_busy.lock() {
+        if !busy.insert(repo.clone()) {
+            return;
+        }
+    }
+    let action: &'static str = if repo.join(".codegraph").exists() {
+        "sync"
+    } else {
+        "index"
+    };
+    tauri::async_runtime::spawn(async move {
+        match run_codegraph_cmd(repo.clone(), action).await {
+            Ok(output) => {
+                let summary = if output.is_empty() {
+                    format!("auto codegraph {action} complete")
+                } else {
+                    output.lines().take(2).collect::<Vec<_>>().join(" | ")
+                };
+                let _ = app.emit(
+                    "magi://log",
+                    json!({
+                        "level": "info",
+                        "lvl": "ok",
+                        "agent": "GRAPH",
+                        "title": action.to_uppercase(),
+                        "msg": summary,
+                    }),
+                );
+                emit_state(&app, &repo, &store, &usage);
+            }
+            Err(err) => {
+                let _ = app.emit(
+                    "magi://log",
+                    json!({
+                        "level": "warn",
+                        "lvl": "warn",
+                        "agent": "GRAPH",
+                        "title": action.to_uppercase(),
+                        "msg": format!("auto codegraph {action} skipped: {err}"),
+                    }),
+                );
+            }
+        }
+        if let Ok(mut busy) = graph_busy.lock() {
+            busy.remove(&repo);
+        }
+    });
+}
+
 fn state_snapshot(
     repo: &Path,
     store: &Store,
@@ -245,6 +347,7 @@ fn state_snapshot(
         "power_mode": power_mode,
         "ollama_model": ollama_model,
         "codegraph_indexed": repo.join(".codegraph").exists(),
+        "auto_codegraph": auto_codegraph_enabled(store),
         "tasks": tasks,
         "branches": branches,
         "backup_providers": backup_providers,
@@ -386,6 +489,7 @@ fn spawn_agent_task(
     store: Store,
     pending_ask: Arc<Mutex<HashMap<i64, oneshot::Sender<String>>>>,
     running_tasks: Arc<std::sync::Mutex<HashMap<i64, tauri::async_runtime::JoinHandle<()>>>>,
+    graph_busy: Arc<std::sync::Mutex<HashSet<PathBuf>>>,
     usage: Arc<std::sync::Mutex<UsageStats>>,
     task_id: i64,
     requested_agent: &str,
@@ -518,6 +622,7 @@ fn spawn_agent_task(
 
         match result {
             Ok(task) => {
+                let status = task.status.clone();
                 let _ = app_bg.emit(
                     "magi://log",
                     json!({
@@ -526,9 +631,18 @@ fn spawn_agent_task(
                         "agent": agent_bg.to_uppercase(),
                         "task_id": task_id,
                         "title": format!("#{task_id}"),
-                        "msg": format!("task finished ({})", task.status),
+                        "msg": format!("task finished ({status})"),
                     }),
                 );
+                if status == "done" {
+                    spawn_codegraph_if_enabled(
+                        app_bg.clone(),
+                        repo.clone(),
+                        store.clone(),
+                        Arc::clone(&usage),
+                        Arc::clone(&graph_busy),
+                    );
+                }
             }
             Err(err) => {
                 let _ = app_bg.emit(
@@ -704,6 +818,13 @@ fn set_repo(app: AppHandle, state: State<'_, AppState>, path: String) -> Result<
         }),
     );
     emit_state(&app, &repo, &store, &state.usage);
+    spawn_codegraph_if_enabled(
+        app.clone(),
+        repo.clone(),
+        store,
+        Arc::clone(&state.usage),
+        Arc::clone(&state.graph_busy),
+    );
     Ok(json!({
         "ok": true,
         "repo": repo_str,
@@ -850,13 +971,49 @@ fn query_nvidia_gpu() -> Option<Value> {
 
 #[tauri::command]
 async fn get_diagnostics(state: State<'_, AppState>) -> Result<Value, String> {
-    let (cpu_pct, ram_used_mb, ram_total_mb) = {
+    let (cpu_pct, ram_used_mb, ram_total_mb, processes) = {
         let mut sys = state.sys.lock().map_err(|_| "sysinfo lock poisoned".to_string())?;
         sys.refresh_cpu_usage();
         sys.refresh_memory();
+        sys.refresh_processes(ProcessesToUpdate::All, true);
         let used = sys.used_memory() / (1024 * 1024);
         let total = sys.total_memory() / (1024 * 1024);
-        (sys.global_cpu_usage(), used, total)
+        let cpus = sys.cpus().len().max(1) as f32;
+        let mut procs: Vec<(f32, u64, u32, String, bool)> = sys
+            .processes()
+            .iter()
+            .map(|(pid, p)| {
+                let name = p.name().to_string_lossy().to_string();
+                let lower = name.to_lowercase();
+                let is_magi = lower.contains("ollama")
+                    || lower.contains("claude")
+                    || lower.contains("magi")
+                    || lower.contains("codegraph")
+                    || lower.contains("llama");
+                let cpu = ((p.cpu_usage() / cpus) * 10.0).round() / 10.0;
+                let mem_mb = p.memory() / (1024 * 1024);
+                (cpu, mem_mb, pid.as_u32(), name, is_magi)
+            })
+            .collect();
+        procs.sort_by(|a, b| {
+            b.0.partial_cmp(&a.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| b.1.cmp(&a.1))
+        });
+        let top: Vec<Value> = procs
+            .into_iter()
+            .take(12)
+            .map(|(cpu, ram_mb, pid, name, is_magi)| {
+                json!({
+                    "pid": pid,
+                    "name": name,
+                    "cpu_pct": cpu,
+                    "ram_mb": ram_mb,
+                    "is_magi": is_magi,
+                })
+            })
+            .collect();
+        (sys.global_cpu_usage(), used, total, top)
     };
 
     let gpu = tokio::task::spawn_blocking(query_nvidia_gpu)
@@ -898,6 +1055,7 @@ async fn get_diagnostics(state: State<'_, AppState>) -> Result<Value, String> {
         "ram_total_mb": ram_total_mb,
         "gpu": gpu,
         "ollama": ollama,
+        "processes": processes,
         "usage": usage_snapshot(&state.usage),
     }))
 }
@@ -1026,43 +1184,50 @@ fn save_magi_md(app: AppHandle, state: State<'_, AppState>, content: String) -> 
 }
 
 #[tauri::command]
+fn set_auto_codegraph(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<Value, String> {
+    let (repo, _db, store) = state.ctx_clone()?;
+    store
+        .set_meta("auto_codegraph", if enabled { "true" } else { "false" })
+        .map_err(|e| e.to_string())?;
+    let _ = app.emit(
+        "magi://log",
+        json!({
+            "level": "info",
+            "lvl": "ok",
+            "agent": "GRAPH",
+            "title": "CONFIG",
+            "msg": format!("auto codegraph set to {}", if enabled { "ON" } else { "OFF" }),
+        }),
+    );
+    emit_state(&app, &repo, &store, &state.usage);
+    if enabled {
+        spawn_codegraph_if_enabled(
+            app,
+            repo,
+            store,
+            Arc::clone(&state.usage),
+            Arc::clone(&state.graph_busy),
+        );
+    }
+    Ok(json!({
+        "ok": true,
+        "auto_codegraph": enabled,
+    }))
+}
+
+#[tauri::command]
 async fn index_codegraph(app: AppHandle, state: State<'_, AppState>) -> Result<Value, String> {
     let (repo, _db, store) = state.ctx_clone()?;
-    let action = if repo.join(".codegraph").exists() {
+    let action: &'static str = if repo.join(".codegraph").exists() {
         "sync"
     } else {
         "index"
     };
-    let repo_bg = repo.clone();
-    let action_owned = action.to_string();
-    let output = tokio::task::spawn_blocking(move || -> Result<String, String> {
-        let exe = if cfg!(windows) {
-            "codegraph.cmd"
-        } else {
-            "codegraph"
-        };
-        let mut cmd = std::process::Command::new(exe);
-        cmd.arg(&action_owned).current_dir(&repo_bg);
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
-        }
-        let out = cmd
-            .output()
-            .map_err(|e| format!("failed to run {exe} {action_owned}: {e}"))?;
-        let combined = format!(
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        if !out.status.success() {
-            return Err(format!("{exe} {action_owned} failed: {}", combined.trim()));
-        }
-        Ok(combined.trim().to_string())
-    })
-    .await
-    .map_err(|e| format!("codegraph task failed: {e}"))??;
+    let output = run_codegraph_cmd(repo.clone(), action).await?;
 
     let _ = app.emit(
         "magi://log",
@@ -1207,6 +1372,7 @@ async fn plan_goal(
                             store.clone(),
                             Arc::clone(&state.pending_ask),
                             Arc::clone(&state.running_tasks),
+                            Arc::clone(&state.graph_busy),
                             Arc::clone(&state.usage),
                             child_id,
                             &spec.agent,
@@ -1308,6 +1474,7 @@ async fn run_task(
         store.clone(),
         Arc::clone(&state.pending_ask),
         Arc::clone(&state.running_tasks),
+        Arc::clone(&state.graph_busy),
         Arc::clone(&state.usage),
         task_id,
         &agent,
@@ -1326,6 +1493,19 @@ pub fn run() {
     let state = AppState::from_env().expect("failed to initialize MAGI app state");
     tauri::Builder::default()
         .manage(state)
+        .setup(|app| {
+            let st = app.state::<AppState>();
+            if let Ok((repo, _db, store)) = st.ctx_clone() {
+                spawn_codegraph_if_enabled(
+                    app.handle().clone(),
+                    repo,
+                    store,
+                    Arc::clone(&st.usage),
+                    Arc::clone(&st.graph_busy),
+                );
+            }
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             pick_folder,
             answer_prompt,
@@ -1341,6 +1521,7 @@ pub fn run() {
             set_ollama_model,
             read_magi_md,
             save_magi_md,
+            set_auto_codegraph,
             index_codegraph,
             local_chat,
             plan_goal,

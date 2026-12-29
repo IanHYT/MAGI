@@ -183,6 +183,59 @@
     transition: width .12s linear;
   }
 
+  .cell i.vram-total-layer,
+  .cell i.vram-llm-layer {
+    position: absolute;
+    left: 0;
+    top: 1px;
+    bottom: 1px;
+    height: auto;
+  }
+
+  .cell i.vram-total-layer {
+    z-index: 1;
+    background: repeating-linear-gradient(90deg, rgba(255, 141, 0, 0.42) 0 6px, #000 6px 8px);
+  }
+
+  .cell i.vram-llm-layer {
+    z-index: 2;
+    background: repeating-linear-gradient(90deg, var(--c, var(--mint)) 0 6px, #000 6px 8px);
+  }
+
+  .proc-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 11px;
+  }
+  .proc-table th {
+    text-align: left;
+    font-size: 9px;
+    opacity: .75;
+    padding: 4px 5px;
+    border-bottom: 1px solid var(--amber-dim);
+  }
+  .proc-table td {
+    padding: 4px 5px;
+    border-bottom: 1px solid rgba(255, 141, 0, 0.14);
+    white-space: nowrap;
+  }
+  .proc-table td.proc-name {
+    max-width: 165px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .proc-table tr.is-magi td {
+    color: var(--mint);
+    font-weight: bold;
+  }
+  body.theme-normal .proc-table th,
+  body.theme-normal .proc-table td {
+    border-bottom-color: #2b2b2b;
+  }
+  body.theme-normal .proc-table tr.is-magi td {
+    color: #d97757;
+  }
+
   .q-row.crit .cell i {
     animation: qFlicker .35s infinite step-end;
   }
@@ -1412,6 +1465,19 @@
     font-size: 18px;
   }
   body.theme-normal .q-time .ms { color: #9a9a9a; }
+  body.theme-normal .q-row.crit .q-time {
+    animation: none;
+    color: #e0524c;
+    text-shadow: none;
+  }
+  body.theme-normal .cell i.vram-total-layer {
+    background: #555;
+    border-radius: 2px;
+  }
+  body.theme-normal .cell i.vram-llm-layer {
+    background: var(--c, #d97757);
+    border-radius: 2px;
+  }
   body.theme-normal .cell {
     border: 1px solid #3a3a3a;
     border-radius: 4px;
@@ -1624,8 +1690,8 @@
 
       <div class="q-row" id="row-vram">
         <div class="q-name">LOCAL // GPU<small id="vram-sub">scanning…</small></div>
-        <div class="q-time" id="t-vram">--<span class="ms">% GPU</span></div>
-        <div class="battery"><div class="cell"><i id="b-vram"></i></div><div class="tokens" id="k-vram">--</div></div>
+        <div class="q-time" id="t-vram">--<span class="ms"> LLM</span></div>
+        <div class="battery"><div class="cell"><i id="b-vram" class="vram-total-layer"></i><i id="b-vram-llm" class="vram-llm-layer"></i></div><div class="tokens" id="k-vram">--</div></div>
         <div class="q-warn" id="w-vram"></div>
       </div>
 
@@ -1677,6 +1743,7 @@
       <button id="btn-refresh">refresh state</button>
       <button id="btn-branches">Branches (0)</button>
       <button id="btn-save-trees">Save Trees</button>
+      <button id="btn-procs">Procs</button>
       <button id="btn-magi-md">MAGI.md</button>
       <button id="btn-graph">Index Graph</button>
       <button id="btn-settings">Settings</button>
@@ -1880,6 +1947,35 @@ function refreshDrawer() {
         return `<div class="${cls}">${mark}<b>${escapeHtml(b.name)}</b> <span class="ts">${escapeHtml(b.commit || '')}</span>${b.current ? ' (HEAD)' : ''}</div>`;
       }).join('');
     }
+  } else if (drawerTarget.kind === 'procs') {
+    const d = LAST_DIAG;
+    $('d-title').textContent = 'RUNNING PROCESSES';
+    metaEl.classList.remove('show');
+    metaEl.innerHTML = '';
+    if (!d) {
+      ctxEl.className = 'warn';
+      ctxEl.textContent = 'Waiting for diagnostics poll…';
+      optsEl.innerHTML = '';
+      logEl.innerHTML = '';
+    } else {
+      const gb = mb => (mb / 1024).toFixed(1) + 'G';
+      ctxEl.className = 'ok';
+      ctxEl.textContent = `CPU ${Math.round(d.cpu_pct || 0)}% • RAM ${gb(d.ram_used_mb)}/${gb(d.ram_total_mb)}` +
+        (d.gpu ? ` • GPU ${d.gpu.util_pct}% ${d.gpu.temp_c}°C` : '');
+      optsEl.innerHTML = '<button data-proc-opt="refresh" class="opt-ok">Refresh Now</button>';
+      const procs = Array.isArray(d.processes) ? d.processes : [];
+      if (procs.length === 0) {
+        logEl.innerHTML = '<div class="warn">No process data available.</div>';
+      } else {
+        logEl.innerHTML =
+          `<table class="proc-table"><thead><tr><th>PID</th><th>PROCESS</th><th style="text-align:right">CPU%</th><th style="text-align:right">RAM</th></tr></thead><tbody>` +
+          procs.map(p =>
+            `<tr class="${p.is_magi ? 'is-magi' : ''}"><td>${p.pid}</td><td class="proc-name" title="${escapeHtml(p.name)}">${escapeHtml(p.name)}</td><td style="text-align:right">${Number(p.cpu_pct || 0).toFixed(1)}%</td><td style="text-align:right">${p.ram_mb >= 1024 ? gb(p.ram_mb) : p.ram_mb + 'M'}</td></tr>`
+          ).join('') +
+          `</tbody></table>` +
+          `<div class="setting-group" style="margin-top:8px"><div class="setting-label">NOTE</div><div class="setting-val" style="opacity:.75">Highlighted rows belong to MAGI / Ollama / Claude / CodeGraph.</div></div>`;
+      }
+    }
   } else if (drawerTarget.kind === 'magi_md') {
     $('d-title').textContent = 'MAGI.md // REPO CONTEXT';
     metaEl.classList.remove('show');
@@ -1911,6 +2007,13 @@ function refreshDrawer() {
         <div class="setting-row">
           <button data-set-power="normal" class="${!magiBackup ? 'active-demo' : ''}">Normal</button>
           <button data-set-power="low_power" class="${magiBackup ? 'active-demo' : ''}">Backup / Low Power</button>
+        </div>
+      </div>
+      <div class="setting-group">
+        <div class="setting-label">AUTO CODEGRAPH (DEFAULT ON)</div>
+        <div class="setting-row">
+          <button data-set-autograph="true" class="${autoCodegraph ? 'active-demo' : ''}">On</button>
+          <button data-set-autograph="false" class="${!autoCodegraph ? 'active-demo' : ''}">Off</button>
         </div>
       </div>
       <div class="setting-group">
@@ -1991,6 +2094,11 @@ $('d-opts').onclick = e => {
   const brOpt = e.target.dataset.branchOpt;
   if (brOpt === 'save') {
     saveTreeSnapshot();
+    return;
+  }
+
+  if (e.target.dataset.procOpt === 'refresh') {
+    pollDiagnostics();
     return;
   }
 
@@ -2201,13 +2309,18 @@ const BALTHASAR_HISTORY = []; // [{ role: 'user'|'assistant', content }]
 let balthasarBusy = false;
 let activeBalthasarTree = null;
 
+let LAST_DIAG = null;
+let autoCodegraph = true;
+
 function renderDiagnostics(d) {
   if (!d) return;
+  LAST_DIAG = d;
   const gb = mb => (mb / 1024).toFixed(1) + 'G';
   const vramRow = $('row-vram');
   const vramSub = $('vram-sub');
   const vramVal = $('t-vram');
   const vramBar = $('b-vram');
+  const vramLlmBar = $('b-vram-llm');
   const vramTxt = $('k-vram');
   const vramWarn = $('w-vram');
   let worstPct = 0;
@@ -2219,23 +2332,26 @@ function renderDiagnostics(d) {
     const shortName = String(d.gpu.name || 'GPU').replace(/^NVIDIA\s+(GeForce\s+)?/i, '').replace(/\s+Laptop\s+GPU/i, '');
     const mPart = modelInfo ? ` • ${modelInfo.name}` : '';
     vramSub.textContent = `${shortName} ${d.gpu.temp_c}°C • CPU ${Math.round(d.cpu_pct || 0)}%${mPart}`;
-    vramVal.innerHTML = `${d.gpu.util_pct}<span class="ms">% GPU</span>`;
     const vp = d.gpu.vram_total_mb > 0 ? Math.min(100, (d.gpu.vram_used_mb / d.gpu.vram_total_mb) * 100) : 0;
     totalVramPct = Math.round(vp);
     llmVramPct = (modelInfo && d.gpu.vram_total_mb > 0)
       ? Math.min(100, Math.round((modelInfo.vram_mb / d.gpu.vram_total_mb) * 100))
       : 0;
-    vramRow.style.setProperty('--c', vp > 88 ? '#ff2a1f' : vp > 68 ? '#ffd400' : '#25f2b4');
+    vramVal.innerHTML = `${llmVramPct}<span class="ms">% LLM</span>`;
+    const llmColor = llmVramPct > 85 ? '#ff2a1f' : llmVramPct > 65 ? '#ffd400' : '#25f2b4';
+    vramRow.style.setProperty('--c', llmColor);
     vramBar.style.width = vp.toFixed(1) + '%';
+    if (vramLlmBar) vramLlmBar.style.width = Math.min(vp, llmVramPct).toFixed(1) + '%';
     const ramBit = d.ram_total_mb ? ` • RAM ${gb(d.ram_used_mb)}/${gb(d.ram_total_mb)}` : '';
     vramTxt.innerHTML = `${llmVramPct}%/${totalVramPct}% VRAM <small>${gb(d.gpu.vram_used_mb)}/${gb(d.gpu.vram_total_mb)}${ramBit}</small>`;
     vramRow.classList.toggle('crit', vp > 94);
     worstPct = Math.max(worstPct, vp);
   } else {
     vramSub.textContent = `CPU ${Math.round(d.cpu_pct || 0)}% • RAM ${gb(d.ram_used_mb)}/${gb(d.ram_total_mb)}`;
-    vramVal.innerHTML = `--<span class="ms">%</span>`;
+    vramVal.innerHTML = `0<span class="ms">% LLM</span>`;
     vramTxt.textContent = '--';
     vramBar.style.width = '0%';
+    if (vramLlmBar) vramLlmBar.style.width = '0%';
   }
 
   if (modelInfo && modelInfo.ram_mb > 256) {
@@ -2278,16 +2394,27 @@ function renderDiagnostics(d) {
     const active = el.dataset.s === st;
     el.className = active ? ('on ' + (st === 'heavy' ? '' : st === 'normal' ? 'ok' : 'warn')) : '';
   });
+
+  if (drawerTarget && drawerTarget.kind === 'procs') {
+    refreshDrawer();
+  }
 }
 
 async function pollDiagnostics() {
   if (!window.MAGI_BRIDGE.isTauri) {
     renderDiagnostics({
-      cpu_pct: 24,
-      ram_used_mb: 19456,
+      cpu_pct: 18,
+      ram_used_mb: 16384,
       ram_total_mb: 32768,
-      gpu: { name: 'NVIDIA GeForce RTX 4060 Laptop GPU', util_pct: 12, vram_used_mb: 7741, vram_total_mb: 8188, temp_c: 64 },
-      ollama: [{ name: 'qwen3.6:35b-a3b-coding', size_mb: 22528, vram_mb: 5400, ram_mb: 17128 }],
+      gpu: { name: 'NVIDIA GeForce RTX 4060 Laptop GPU', util_pct: 22, vram_used_mb: 4270, vram_total_mb: 8188, temp_c: 61 },
+      ollama: [{ name: 'qwen3:4b', size_mb: 2960, vram_mb: 2960, ram_mb: 0 }],
+      processes: [
+        { pid: 1042, name: 'ollama.exe', cpu_pct: 6.4, ram_mb: 2960, is_magi: true },
+        { pid: 29572, name: 'Antigravity.exe', cpu_pct: 4.1, ram_mb: 510, is_magi: false },
+        { pid: 45108, name: 'RobloxStudioBeta.exe', cpu_pct: 3.8, ram_mb: 803, is_magi: false },
+        { pid: 3712, name: 'chrome.exe', cpu_pct: 1.9, ram_mb: 412, is_magi: false },
+        { pid: 47504, name: 'magi-app.exe', cpu_pct: 0.7, ram_mb: 98, is_magi: true },
+      ],
       usage: { claude_runs: 3, claude_turns: 19, claude_cost_usd: 0.48, agy_runs: 0, agy_turns: 0, agy_available: false },
     });
     return;
@@ -2585,6 +2712,18 @@ $('btn-branches').addEventListener('click', () => {
 });
 
 let magiMdDraft = '';
+$('btn-procs').addEventListener('click', () => {
+  drawerTarget = { kind: 'procs', ref: null };
+  $('drawer').classList.add('open');
+  document.body.classList.add('drawer-open');
+  refreshDrawer();
+  pollDiagnostics();
+});
+
+$('row-vram').style.cursor = 'pointer';
+$('row-vram').title = 'Click to inspect running processes';
+$('row-vram').addEventListener('click', () => $('btn-procs').click());
+
 $('btn-magi-md').addEventListener('click', async () => {
   if (!window.MAGI_BRIDGE.isTauri) {
     magiMdDraft = '# Demo Repo — MAGI Context\n\nEdit MAGI.md inside the desktop app.';
@@ -2644,6 +2783,21 @@ $('d-log').addEventListener('click', async (e) => {
   if (th) {
     setTheme(th);
     termLog('MAGI', 'THEME', `switched to ${th === 'normal' ? 'Normal Mode' : 'LARP Mode'}`, 'ok');
+    return;
+  }
+  const ag = e.target.dataset.setAutograph;
+  if (ag === 'true' || ag === 'false') {
+    const enabled = ag === 'true';
+    autoCodegraph = enabled;
+    if (window.MAGI_BRIDGE.isTauri) {
+      try {
+        await window.MAGI_BRIDGE.invoke('set_auto_codegraph', { enabled });
+        await syncLiveState();
+      } catch (err) {
+        termLog('GRAPH', 'ERR', 'set_auto_codegraph failed: ' + err, 'err');
+      }
+    }
+    if (drawerTarget && drawerTarget.kind === 'settings') refreshDrawer();
     return;
   }
   const pw = e.target.dataset.setPower;
@@ -3307,6 +3461,10 @@ function applyLiveState(state) {
     const bb = $('btn-branches');
     if (bb) bb.textContent = `Branches (${LIVE_BRANCHES.length})`;
     if (drawerTarget && drawerTarget.kind === 'branches') refreshDrawer();
+  }
+  if (typeof state.auto_codegraph === 'boolean') {
+    autoCodegraph = state.auto_codegraph;
+    if (drawerTarget && drawerTarget.kind === 'settings') refreshDrawer();
   }
   if (typeof state.codegraph_indexed === 'boolean') {
     const gb = $('btn-graph');
