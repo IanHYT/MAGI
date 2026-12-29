@@ -143,15 +143,31 @@ impl Orchestrator {
                 .ok_or_else(|| OrchestratorError::Message(format!("task #{task_id} not found")))?,
         };
 
-        let wt = self.wt.create(agent, task_id, "HEAD").await?;
-        (self.say)(
-            "info",
-            &format!(
-                "task #{task_id} claimed by {agent}; worktree {} on {}",
-                wt.path.display(),
-                wt.branch
-            ),
-        );
+        let wt = match self.wt.create(agent, task_id, "HEAD").await {
+            Ok(wt) => {
+                (self.say)(
+                    "info",
+                    &format!(
+                        "task #{task_id} claimed by {agent}; worktree {} on {}",
+                        wt.path.display(),
+                        wt.branch
+                    ),
+                );
+                wt
+            }
+            Err(magi_git::GitError::AlreadyExists(path)) => {
+                let branch = format!("agent/{agent}-{task_id}");
+                (self.say)(
+                    "info",
+                    &format!(
+                        "task #{task_id} reusing existing worktree {} on {branch}",
+                        path.display()
+                    ),
+                );
+                magi_git::Worktree { path, branch }
+            }
+            Err(e) => return Err(e.into()),
+        };
 
         let cfg = self
             .repo
