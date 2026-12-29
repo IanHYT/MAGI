@@ -1981,6 +1981,141 @@ async fn run_claude_text(
 }
 
 #[tauri::command]
+async fn quick_chat(
+    state: State<'_, AppState>,
+    model_id: String,
+    messages: Vec<magi_runners::ChatMessage>,
+) -> Result<Value, String> {
+    let (repo, _db, store) = state.ctx_clone()?;
+    let mut prompt = String::new();
+    for m in &messages {
+        prompt.push_str(&format!("{}: {}\n", m.role.to_uppercase(), m.content));
+    }
+    prompt.push_str("\nRespond concisely and helpfully.");
+
+    if let Some(claude_model) = model_id.strip_prefix("claude:") {
+        let model = match claude_model.trim().to_lowercase().as_str() {
+            "opus" => "opus",
+            "sonnet" => "sonnet",
+            _ => "haiku",
+        };
+        if let Some(reply) = run_claude_text(&prompt, model, 120, &state.usage).await {
+            return Ok(json!({
+                "ok": true,
+                "provider": format!("CLAUDE ({})", model.to_uppercase()),
+                "reply": reply,
+            }));
+        }
+        let router = BackupPowerRouter::new(Some(resolve_providers(&repo, &store)));
+        let (_p, reply, _t) = router
+            .chat_with_options(&messages, None, 4096, Duration::from_secs(300), Some(false))
+            .await
+            .map_err(|e| e.to_string())?;
+        return Ok(json!({
+            "ok": true,
+            "provider": "OMEGA FAILSAFE (LOCAL NO-THINK)",
+            "reply": reply,
+            "failsafe": true,
+        }));
+    }
+
+    if let Some(agy_tier) = model_id.strip_prefix("agy:") {
+        let strength = match agy_tier.trim().to_lowercase().as_str() {
+            "neon" | "heavy" => "heavy",
+            "carbon" | "medium" => "medium",
+            _ => "light",
+        };
+        let model = gemini_model_for_strength(strength);
+        let mut cmd = tokio::process::Command::new("agy");
+        cmd.args([
+            "-p",
+            &prompt,
+            "--model",
+            model,
+            "--output-format",
+            "text",
+            "--print-timeout",
+            "90s",
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+        #[cfg(windows)]
+        cmd.creation_flags(0x0800_0000);
+
+        let out = tokio::time::timeout(Duration::from_secs(100), cmd.output())
+            .await
+            .map_err(|_| "agy quick_chat timed out".to_string())?
+            .map_err(|e| format!("failed to spawn agy: {e}"))?;
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !out.status.success() || stdout.is_empty() {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(if stderr.is_empty() {
+                "agy returned no output".to_string()
+            } else {
+                stderr
+            });
+        }
+        spawn_agy_usage_refresh(Arc::clone(&state.usage));
+        return Ok(json!({
+            "ok": true,
+            "provider": format!("GEMINI ({})", agy_tier.trim().to_uppercase()),
+            "reply": stdout,
+        }));
+    }
+
+    let ollama_model = model_id
+        .strip_prefix("ollama:")
+        .unwrap_or(&model_id)
+        .trim()
+        .to_string();
+    let mut providers = resolve_providers(&repo, &store);
+    if !ollama_model.is_empty() {
+        for p in &mut providers {
+            if p.name == "ollama" {
+                p.model = ollama_model.clone();
+            }
+        }
+    }
+    let router = BackupPowerRouter::new(Some(providers));
+    let (provider, reply, _t) = router
+        .chat_with_options(&messages, None, 4096, Duration::from_secs(300), None)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(json!({
+        "ok": true,
+        "provider": if ollama_model.is_empty() {
+            provider.to_uppercase()
+        } else {
+            format!("OLLAMA ({ollama_model})")
+        },
+        "reply": reply,
+    }))
+}
+
+#[tauri::command]
+fn open_popout_window(app: AppHandle, view: String) -> Result<Value, String> {
+    let target_view = if view.trim().eq_ignore_ascii_case("chat") {
+        "chat"
+    } else {
+        "harness"
+    };
+    let label = format!("magi-popout-{target_view}-{}", now_epoch_s());
+    let title = if target_view == "chat" {
+        "MAGI // Quick Chat"
+    } else {
+        "MAGI // Harness"
+    };
+    let url = tauri::WebviewUrl::App(format!("index.html?view={target_view}").into());
+    tauri::WebviewWindowBuilder::new(&app, &label, url)
+        .title(title)
+        .inner_size(1100.0, 780.0)
+        .build()
+        .map_err(|e| format!("failed to open popout window: {e}"))?;
+    Ok(json!({ "ok": true, "label": label, "view": target_view }))
+}
+
+#[tauri::command]
 async fn local_chat(
     state: State<'_, AppState>,
     messages: Vec<magi_runners::ChatMessage>,
@@ -2445,6 +2580,8 @@ pub fn run() {
             set_coordinator_mode,
             index_codegraph,
             run_repo_preview,
+            quick_chat,
+            open_popout_window,
             local_chat,
             escalate_haiku,
             plan_goal,
