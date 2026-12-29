@@ -3436,7 +3436,8 @@ setInterval(() => {
   }
 }, 1000);
 
-function normalizeDecision(opt) {
+function normalizeDecision(opt, status) {
+  const s = String(opt || '').trim().toLowerCase();
   const m = {
     'approve': 'approve',
     'request changes': 'changes',
@@ -3449,7 +3450,15 @@ function normalizeDecision(opt) {
     'abort branch': 'abort',
     'abort': 'abort',
   };
-  return m[String(opt || '').toLowerCase()] || String(opt || '').toLowerCase();
+  if (m[s]) return m[s];
+  if (status === 'blocked') {
+    if (/abort|cancel/.test(s)) return 'abort';
+    if (/\bskip\b/.test(s)) return 'skip';
+    return 'retry';
+  }
+  if (/^(reject|deny|cancel|abort)\b/.test(s)) return 'reject';
+  if (/\bchanges\b/.test(s)) return 'changes';
+  return 'approve';
 }
 
 function getTaskLogs(taskId) {
@@ -3556,9 +3565,12 @@ function renderLiveTreeNode(task, byParent) {
       options: rawOpts,
       kind: task.status === 'needs_input' ? 'warn' : 'err',
       resolve: async (opt) => {
-        const decision = normalizeDecision(opt);
-        const note = el.hint || null;
-        await window.MAGI_BRIDGE.invoke('decide_task', { taskId: task.id, decision, note });
+        const decision = normalizeDecision(opt, task.status);
+        const note = el.hint ? `${opt} — ${el.hint}` : opt;
+        const res = await window.MAGI_BRIDGE.invoke('decide_task', { taskId: task.id, decision, note });
+        if (res && res.ok === false) {
+          pushTaskLog(task.id, 'decision error: ' + (res.error || 'unknown'), 'err');
+        }
         el.hint = '';
         await syncLiveState();
       },

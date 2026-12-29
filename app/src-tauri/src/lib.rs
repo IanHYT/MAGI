@@ -1004,7 +1004,7 @@ async fn decide_task(
     decision: String,
     note: Option<String>,
 ) -> Result<Value, String> {
-    let (repo, _db, store) = state.ctx_clone()?;
+    let (repo, db_path, store) = state.ctx_clone()?;
     let res = store
         .decide(task_id, &decision, note.as_deref())
         .map_err(|e| e.to_string())?;
@@ -1014,12 +1014,44 @@ async fn decide_task(
         let mut guard = pending.lock().await;
         guard.remove(&task_id)
     };
+    let had_pending = tx_opt.is_some();
     if let Some(tx) = tx_opt {
         let reply = match note.as_deref() {
             Some(n) if !n.trim().is_empty() => format!("{decision}: {n}"),
             _ => decision,
         };
         let _ = tx.send(reply);
+    }
+
+    if !had_pending
+        && res.get("ok").and_then(|v| v.as_bool()) == Some(true)
+        && res.pointer("/task/status").and_then(|v| v.as_str()) == Some("in_progress")
+    {
+        let already_running = state
+            .running_tasks
+            .lock()
+            .map(|g| g.contains_key(&task_id))
+            .unwrap_or(false);
+        if !already_running {
+            let owner = res
+                .pointer("/task/owner_agent")
+                .and_then(|v| v.as_str())
+                .unwrap_or("claude")
+                .to_string();
+            let _ = spawn_agent_task(
+                app.clone(),
+                repo.clone(),
+                db_path,
+                store.clone(),
+                Arc::clone(&state.pending_ask),
+                Arc::clone(&state.running_tasks),
+                Arc::clone(&state.graph_busy),
+                Arc::clone(&state.usage),
+                task_id,
+                &owner,
+                "medium",
+            );
+        }
     }
 
     emit_state(&app, &repo, &store, &state.usage);
