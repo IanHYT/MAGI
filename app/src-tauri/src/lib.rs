@@ -1944,6 +1944,16 @@ async fn run_claude_text(
     timeout_secs: u64,
     usage: &Arc<std::sync::Mutex<UsageStats>>,
 ) -> Option<String> {
+    run_claude_text_in(prompt, model, timeout_secs, usage, None).await
+}
+
+async fn run_claude_text_in(
+    prompt: &str,
+    model: &str,
+    timeout_secs: u64,
+    usage: &Arc<std::sync::Mutex<UsageStats>>,
+    cwd: Option<&Path>,
+) -> Option<String> {
     let out_of_quota = usage
         .lock()
         .ok()
@@ -1959,6 +1969,9 @@ async fn run_claude_text(
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000);
 
@@ -1987,6 +2000,8 @@ async fn quick_chat(
     messages: Vec<magi_runners::ChatMessage>,
 ) -> Result<Value, String> {
     let (repo, _db, store) = state.ctx_clone()?;
+    let chat_dir = std::env::temp_dir().join("magi_quick_chat");
+    let _ = std::fs::create_dir_all(&chat_dir);
     let mut prompt = String::new();
     for m in &messages {
         prompt.push_str(&format!("{}: {}\n", m.role.to_uppercase(), m.content));
@@ -1999,7 +2014,9 @@ async fn quick_chat(
             "sonnet" => "sonnet",
             _ => "haiku",
         };
-        if let Some(reply) = run_claude_text(&prompt, model, 120, &state.usage).await {
+        if let Some(reply) =
+            run_claude_text_in(&prompt, model, 120, &state.usage, Some(&chat_dir)).await
+        {
             return Ok(json!({
                 "ok": true,
                 "provider": format!("CLAUDE ({})", model.to_uppercase()),
@@ -2037,6 +2054,7 @@ async fn quick_chat(
             "--print-timeout",
             "90s",
         ])
+        .current_dir(&chat_dir)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
@@ -2094,7 +2112,35 @@ async fn quick_chat(
 }
 
 #[tauri::command]
-fn open_popout_window(app: AppHandle, view: String) -> Result<Value, String> {
+async fn pick_chat_file() -> Result<Value, String> {
+    let picked = tokio::task::spawn_blocking(|| {
+        rfd::FileDialog::new()
+            .set_title("Attach text/code file to chat")
+            .pick_file()
+    })
+    .await
+    .map_err(|e| format!("file dialog failed: {e}"))?;
+    let Some(path) = picked else {
+        return Ok(json!({ "ok": true, "name": Value::Null }));
+    };
+    let meta = std::fs::metadata(&path).map_err(|e| format!("cannot read file: {e}"))?;
+    if meta.len() > 64 * 1024 {
+        return Err("File is larger than 64 KB — please attach a smaller text/code file.".to_string());
+    }
+    let bytes = std::fs::read(&path).map_err(|e| format!("cannot read file: {e}"))?;
+    if bytes.iter().take(4096).any(|b| *b == 0) {
+        return Err("Binary files are not supported in Quick Chat yet.".to_string());
+    }
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "file.txt".to_string());
+    let content = String::from_utf8_lossy(&bytes).to_string();
+    Ok(json!({ "ok": true, "name": name, "content": content }))
+}
+
+#[tauri::command]
+async fn open_popout_window(app: AppHandle, view: String) -> Result<Value, String> {
     let target_view = if view.trim().eq_ignore_ascii_case("chat") {
         "chat"
     } else {
@@ -2581,6 +2627,7 @@ pub fn run() {
             index_codegraph,
             run_repo_preview,
             quick_chat,
+            pick_chat_file,
             open_popout_window,
             local_chat,
             escalate_haiku,

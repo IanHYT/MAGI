@@ -2286,7 +2286,9 @@
       <div id="qc-bg-rei" aria-hidden="true"><pre id="qc-bg-rei-pre"></pre></div>
       <div id="qc-log"></div>
       <div id="qc-status"></div>
+      <div id="qc-att-bar" style="display:none;padding:4px 12px;font-size:11px;position:relative;z-index:1;"></div>
       <div id="qc-composer">
+        <button id="qc-attach" title="Attach a text, code, or markdown file (max 64 KB)">+ File</button>
         <textarea id="qc-in" rows="2" placeholder="Ask anything... (Enter to send, Shift+Enter for newline)"></textarea>
         <button id="qc-send">Send</button>
       </div>
@@ -4688,6 +4690,24 @@ function renderQuickChats() {
   }
 }
 
+let qcAttachment = null;
+
+function renderQcAttachment() {
+  const bar = $('qc-att-bar');
+  if (!bar) return;
+  if (!qcAttachment) {
+    bar.style.display = 'none';
+    bar.innerHTML = '';
+    return;
+  }
+  bar.style.display = 'flex';
+  bar.style.alignItems = 'center';
+  bar.style.gap = '8px';
+  bar.innerHTML = `<span class="ok">Attached: ${escapeHtml(qcAttachment.name)}</span><button id="qc-att-clear" style="padding:1px 6px;font-size:10px;">×</button>`;
+  const clr = $('qc-att-clear');
+  if (clr) clr.onclick = () => { qcAttachment = null; renderQcAttachment(); };
+}
+
 async function sendQuickChat() {
   if (qcBusy) return;
   const active = getActiveQc();
@@ -4696,9 +4716,14 @@ async function sendQuickChat() {
   const sendBtn = $('qc-send');
   const sel = $('qc-model');
   if (!active || !input) return;
-  const text = input.value.trim();
-  if (!text) return;
+  let text = input.value.trim();
+  if (!text && !qcAttachment) return;
   input.value = '';
+  if (qcAttachment) {
+    text = `[Attached file: ${qcAttachment.name}]\n${qcAttachment.content}\n\n${text || 'Please summarize or help with this file.'}`;
+    qcAttachment = null;
+    renderQcAttachment();
+  }
 
   active.model = sel ? sel.value : (active.model || 'ollama:qwen3:4b');
   if (active.messages.length === 0) {
@@ -4776,6 +4801,21 @@ $('qc-model').addEventListener('change', () => {
     active.model = $('qc-model').value;
     saveQuickChats();
     renderQuickChats();
+  }
+});
+$('qc-attach').addEventListener('click', async () => {
+  if (!window.MAGI_BRIDGE.isTauri) {
+    termLog('CHAT', 'DEMO', 'File attachment requires the desktop app', 'warn');
+    return;
+  }
+  try {
+    const res = await window.MAGI_BRIDGE.invoke('pick_chat_file');
+    if (res && res.name) {
+      qcAttachment = { name: res.name, content: res.content || '' };
+      renderQcAttachment();
+    }
+  } catch (err) {
+    termLog('CHAT', 'FILE ERR', String(err), 'err');
   }
 });
 $('qc-send').addEventListener('click', sendQuickChat);
