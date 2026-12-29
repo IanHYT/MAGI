@@ -3181,7 +3181,8 @@ function startBalthasarTree(mode, goal) {
   tree.truncated = false;
   tree.escalateBusy = false;
   tree.pending = null;
-  tree.treeHistory = [{ role: 'user', content: goal }];
+  // Chat trees share the composer's history, so earlier messages are remembered.
+  tree.treeHistory = mode === 'chat' ? BALTHASAR_HISTORY : [...BALTHASAR_HISTORY, { role: 'user', content: goal }];
   const setSt = (i, cls, label, w) => {
     const st = tree.stage(i);
     if (!st) return;
@@ -3345,7 +3346,6 @@ async function sendToBalthasar() {
 
   if (!window.MAGI_BRIDGE.isTauri) {
     const reply = `Demo reply: got "${text}". Click "Plan & Delegate" to spawn a simulated delegation tree.`;
-    BALTHASAR_HISTORY.push({ role: 'assistant', content: reply });
     bTree.finishOk('DEMO');
     bTree.reply('DEMO', reply);
     return;
@@ -3355,10 +3355,9 @@ async function sendToBalthasar() {
   bTree.tree.chatBusy = true;
   refreshDrawer();
   try {
-    const res = await window.MAGI_BRIDGE.invoke('local_chat', { messages: bTree.tree.treeHistory });
+    const res = await window.MAGI_BRIDGE.invoke('local_chat', { messages: bTree.tree.treeHistory.slice(-20) });
     const provider = (res && res.provider) ? res.provider.toUpperCase() : 'LOCAL';
     const reply = (res && res.reply) ? res.reply : '(empty reply)';
-    BALTHASAR_HISTORY.push({ role: 'assistant', content: reply });
     bTree.finishOk(provider);
     bTree.reply(provider, reply, '', Boolean(res && res.truncated));
   } catch (err) {
@@ -3559,6 +3558,7 @@ async function applyRepoPath() {
     LIVE_ACTIVITY.clear();
     COLLAPSED_TASKS.clear();
     activeBalthasarTree = null;
+    BALTHASAR_HISTORY.length = 0;
     closeDrawer();
     await syncLiveState();
   } catch (err) {
@@ -3796,11 +3796,13 @@ function attachKillSwitch(el, onConfirm) {
 
   killBtn.onclick = (e) => {
     e.stopPropagation();
-    el.classList.toggle('kill-armed');
+    const armed = el.classList.toggle('kill-armed');
+    if (el.taskId != null) armed ? ARMED_TASKS.add(el.taskId) : ARMED_TASKS.delete(el.taskId);
   };
   cancelBtn.onclick = (e) => {
     e.stopPropagation();
     el.classList.remove('kill-armed');
+    ARMED_TASKS.delete(el.taskId);
   };
   confirmBtn.onclick = (e) => {
     e.stopPropagation();
@@ -4136,6 +4138,7 @@ const LIVE_LOGS = new Map();       // taskId -> [{ts, msg, lvl}]
 const LIVE_PROMPTS = new Map();    // taskId -> { prompt, options }
 const LIVE_ACTIVITY = new Map();   // taskId -> { text, startedAt, lvl, running }
 const COLLAPSED_TASKS = new Set(); // taskId
+const ARMED_TASKS = new Set();     // taskIds showing CONFIRM KILL
 let LIVE_TASKS = [];
 let LIVE_BRANCHES = [];
 
@@ -4231,6 +4234,7 @@ function renderLiveTreeNode(task, byParent) {
   const isRoot = task.parent_id == null;
   let cls = 'tree' + (isRoot ? ' root' : '');
   if (COLLAPSED_TASKS.has(task.id)) cls += ' collapsed';
+  if (ARMED_TASKS.has(task.id)) cls += ' kill-armed';
   if (LIVE_PROMPTS.has(task.id) || task.status === 'needs_input') cls += ' alert-y';
   else if (task.status === 'blocked' || task.status === 'cancelled') cls += ' alert-r';
   el.className = cls;
@@ -4331,7 +4335,7 @@ function renderLiveTreeNode(task, byParent) {
       options: rawOpts,
       kind: task.status === 'needs_input' ? 'warn' : 'err',
       resolve: async (opt) => {
-        const decision = normalizeDecision(opt, task.status);
+        const decision = rawOpts.includes(opt) ? opt : normalizeDecision(opt, task.status);
         const note = el.hint ? `${opt} — ${el.hint}` : opt;
         const res = await window.MAGI_BRIDGE.invoke('decide_task', { taskId: task.id, decision, note });
         if (res && res.ok === false) {

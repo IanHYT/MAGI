@@ -104,7 +104,10 @@ fn normalize_components(p: &Path) -> PathBuf {
 impl WorktreeManager {
     pub fn new(repo: impl AsRef<Path>, root: Option<PathBuf>) -> Self {
         let repo = canonicalize_clean(repo.as_ref());
-        let default_root = repo.parent().unwrap_or(&repo).join("worktrees");
+        // One folder per repo: task ids restart at 1 in every repo, so a shared folder
+        // would hand one project's `claude-2` to another.
+        let repo_name = repo.file_name().map(|n| n.to_os_string()).unwrap_or_else(|| "repo".into());
+        let default_root = repo.parent().unwrap_or(&repo).join("worktrees").join(repo_name);
         let root = match root {
             Some(r) => canonicalize_clean(&r),
             None => canonicalize_clean(&default_root),
@@ -375,6 +378,11 @@ mod tests {
             git(&repo, &["status", "--porcelain"]).trim().is_empty(),
             "failed merge left repo dirty"
         );
+
+        // A sibling repo with the same task ids must get its own worktree folder.
+        let other = dir.path().join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        assert_ne!(WorktreeManager::new(&other, None).root, wm.root);
 
         wm.remove("claude", 1, true).await.unwrap();
         wm.remove("antigravity", 2, true).await.unwrap();

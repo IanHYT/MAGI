@@ -214,6 +214,13 @@ impl Orchestrator {
             &wt.branch,
             max_turns,
         );
+        // Overrides typed at plan approval (or before launch) go straight into the first prompt.
+        let notes = self.store.take_user_notes(agent, task_id)?;
+        if !notes.is_empty() {
+            prompt.push_str("\nInstructions from the human. Follow these over the description:\n");
+            prompt.push_str(&notes.join("\n"));
+            prompt.push('\n');
+        }
 
         let say_ev = Arc::clone(&self.say);
         let agent_label = agent.to_string();
@@ -233,6 +240,7 @@ impl Orchestrator {
         let mut finished_loop = false;
 
         for _round_no in 0..MAX_ROUNDS {
+            self.store.clear_decision(task_id)?;
             let res = runner
                 .run(
                     &prompt,
@@ -267,6 +275,14 @@ impl Orchestrator {
                 }
                 finished_loop = true;
                 break;
+            }
+
+            // The user can answer while the agent is still running; resume with that answer.
+            if task.status == "in_progress" {
+                if let Some(decision) = task.decision.clone() {
+                    prompt = resume_prompt(&decision, task.decision_note.as_deref());
+                    continue;
+                }
             }
 
             if task.status == "in_progress" {
@@ -309,14 +325,7 @@ impl Orchestrator {
                 break;
             }
 
-            prompt = match note {
-                Some(ref n) if !n.is_empty() => format!(
-                    "The user decided: {decision}. Note: {n} Call read_messages for details, then continue the task."
-                ),
-                _ => format!(
-                    "The user decided: {decision}. Call read_messages for details, then continue the task."
-                ),
-            };
+            prompt = resume_prompt(&decision, note.as_deref());
         }
 
         if !finished_loop {
@@ -404,17 +413,8 @@ impl Orchestrator {
         let prompt = format!("decision {options:?} [optional note after ':'] > ");
         loop {
             let raw = (self.ask)(prompt.clone()).await;
-            let trimmed = raw.trim();
-            let (decision, note) = match trimmed.split_once(':') {
-                Some((d, n)) => {
-                    let n_trimmed = n.trim();
-                    let note = (!n_trimmed.is_empty()).then(|| n_trimmed.to_string());
-                    (d.trim().to_string(), note)
-                }
-                None => (trimmed.to_string(), None),
-            };
-            if options.iter().any(|opt| opt == &decision) {
-                return Ok((decision, note));
+            if let Some(answer) = parse_answer(raw.trim(), &options) {
+                return Ok(answer);
             }
             (self.say)("warn", &format!("choose one of {options:?}"));
         }
@@ -493,6 +493,25 @@ impl Orchestrator {
         }
         Ok(())
     }
+}
+
+/// Match `option` or `option: note`. Agent-written options may contain ':' themselves.
+fn parse_answer(raw: &str, options: &[String]) -> Option<(String, Option<String>)> {
+    if options.iter().any(|o| o == raw) {
+        return Some((raw.to_string(), None));
+    }
+    options.iter().find_map(|o| {
+        let note = raw.strip_prefix(o.as_str())?.trim_start().strip_prefix(':')?.trim();
+        Some((o.clone(), (!note.is_empty()).then(|| note.to_string())))
+    })
+}
+
+fn resume_prompt(decision: &str, note: Option<&str>) -> String {
+    let note = note
+        .filter(|n| !n.is_empty())
+        .map(|n| format!(" Note: {n}"))
+        .unwrap_or_default();
+    format!("The user decided: {decision}.{note} Call read_messages for details, then continue the task.")
 }
 
 fn build_task_prompt(
@@ -756,6 +775,63 @@ mod tests {
             orch.worktree_manager().list().await.unwrap().is_empty(),
             "worktree should be cleaned up after merge"
         );
+    }
+
+    #[tokio::test]
+    async fn answer_given_mid_run_resumes_and_overrides_reach_the_agent() {
+        let dir = TempDir::new().unwrap();
+        let repo = init_repo(dir.path());
+        let db_path = repo.join(".harness").join("harness.db");
+        std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        let store = Store::open(&db_path).unwrap();
+        store.init().unwrap();
+        let task_id = store.create_task("goal", "desc", None).unwrap()["task"]["id"]
+            .as_i64()
+            .unwrap();
+        store
+            .send_message("user", "claude", "use tabs", Some(task_id))
+            .unwrap();
+
+        let agent_store = store.clone();
+        let fake = Arc::new(FakeRunner::new("claude", move |round, prompt, _, _, _| {
+            if round == 0 {
+                assert!(prompt.contains("use tabs"), "override missing: {prompt}");
+                agent_store
+                    .request_input(task_id, "claude", "ok?", None)
+                    .unwrap();
+                agent_store.decide(task_id, "approve", None).unwrap();
+            } else {
+                assert!(prompt.contains("The user decided: approve"));
+                agent_store.mark_done(task_id, "claude", "", "done").unwrap();
+            }
+            Ok(RunResult { ok: true, ..Default::default() })
+        }));
+        let mut runners: HashMap<String, Arc<dyn Runner>> = HashMap::new();
+        runners.insert("claude".to_string(), fake);
+        let (say, _logs) = make_say_capture();
+        let orch = Orchestrator::new(
+            repo,
+            db_path,
+            PathBuf::from("magi-mcp"),
+            runners,
+            say,
+            make_ask_answers(vec![]),
+            Duration::from_secs(60),
+            None,
+        )
+        .unwrap();
+        assert_eq!(orch.run_task(task_id, "claude").await.unwrap().status, "done");
+    }
+
+    #[test]
+    fn answers_may_contain_colons() {
+        let opts = vec!["use a: b".to_string(), "no".to_string()];
+        assert_eq!(parse_answer("use a: b", &opts), Some((opts[0].clone(), None)));
+        assert_eq!(
+            parse_answer("no: later", &opts),
+            Some(("no".to_string(), Some("later".to_string())))
+        );
+        assert_eq!(parse_answer("maybe", &opts), None);
     }
 
     #[tokio::test]

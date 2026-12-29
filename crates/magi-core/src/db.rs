@@ -546,13 +546,21 @@ impl Store {
             let Some(task) = fetch_task(conn, task_id)? else {
                 return Ok(json!({"ok": false, "error": "task not found"}));
             };
-            let new_status = match (task.status.as_str(), decision) {
+            // Agents may offer their own answers to request_input; any of those resumes the task.
+            let offered = task
+                .pending_options
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<Vec<String>>(raw).ok())
+                .is_some_and(|opts| opts.iter().any(|o| o == decision));
+            let lower = decision.to_lowercase();
+            let new_status = match (task.status.as_str(), lower.as_str()) {
                 ("needs_input", "approve") => Some("in_progress"),
                 ("needs_input", "changes") => Some("in_progress"),
                 ("needs_input", "reject") => Some("cancelled"),
                 ("blocked", "retry") => Some("in_progress"),
                 ("blocked", "skip") => Some("done"),
                 ("blocked", "abort") => Some("cancelled"),
+                ("needs_input", _) if offered => Some("in_progress"),
                 _ => None,
             };
             let Some(new_status) = new_status else {
@@ -656,6 +664,34 @@ impl Store {
                 }
             }
             Ok(json!({"ok": true, "message_id": msg_id}))
+        })
+    }
+
+    /// Unread messages the user sent `agent_id` about one task; marks only those read.
+    pub fn take_user_notes(&self, agent_id: &str, task_id: i64) -> Result<Vec<String>, CoreError> {
+        self.tx(|conn| {
+            let filter = "from_agent=?1 AND to_agent=?2 AND task_id=?3 AND read_at IS NULL";
+            let mut stmt =
+                conn.prepare(&format!("SELECT body FROM messages WHERE {filter} ORDER BY id"))?;
+            let notes = stmt
+                .query_map(params![USER, agent_id, task_id], |row| row.get(0))?
+                .collect::<Result<Vec<String>, _>>()?;
+            conn.execute(
+                &format!("UPDATE messages SET read_at={NOW_SQL} WHERE {filter}"),
+                params![USER, agent_id, task_id],
+            )?;
+            Ok(notes)
+        })
+    }
+
+    /// Forget the last decision, so a new one made during the next agent run can be detected.
+    pub fn clear_decision(&self, task_id: i64) -> Result<(), CoreError> {
+        self.tx(|conn| {
+            conn.execute(
+                "UPDATE tasks SET decision=NULL, decision_note=NULL WHERE id=?1",
+                params![task_id],
+            )?;
+            Ok(())
         })
     }
 
@@ -1041,6 +1077,21 @@ mod tests {
             .unwrap();
         let rejected = store.decide(tid, "reject", None).unwrap();
         assert_eq!(rejected["task"]["status"], "cancelled");
+    }
+
+    #[test]
+    fn agent_supplied_options_resume_the_task() {
+        let (_dir, store) = test_store(Limits::default());
+        let tid = store.create_task("goal", "", None).unwrap()["task"]["id"]
+            .as_i64()
+            .unwrap();
+        store.claim_task(tid, "claude").unwrap();
+        store
+            .request_input(tid, "claude", "which db?", Some(vec!["sqlite".into(), "postgres".into()]))
+            .unwrap();
+        assert_eq!(store.decide(tid, "mysql", None).unwrap()["ok"], false);
+        let picked = store.decide(tid, "sqlite", None).unwrap();
+        assert_eq!(picked["task"]["status"], "in_progress");
     }
 
     #[test]

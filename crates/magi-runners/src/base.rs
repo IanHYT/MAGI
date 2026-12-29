@@ -147,7 +147,10 @@ where
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .kill_on_drop(true)
         .spawn()?;
+    // Declared after `child` so it drops first, while the tree is still intact.
+    let mut tree = TreeGuard(child.id());
 
     if let Some(mut stdin) = child.stdin.take() {
         if let Some(text) = stdin_text {
@@ -213,12 +216,32 @@ where
         }
     }
 
+    tree.0 = None; // exited or already killed
+
     let err_bytes = match tokio::time::timeout(Duration::from_secs(5), err_task).await {
         Ok(Ok(bytes)) => bytes,
         _ => Vec::new(),
     };
     let stderr_str = String::from_utf8_lossy(&err_bytes).into_owned();
     Ok((status.and_then(|s| s.code()), timed_out, stderr_str))
+}
+
+/// Kills the process tree if the future running it is dropped (the task was killed).
+struct TreeGuard(Option<u32>);
+
+impl Drop for TreeGuard {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        if let Some(pid) = self.0 {
+            use std::os::windows::process::CommandExt;
+            let _ = std::process::Command::new("taskkill")
+                .args(["/PID", &pid.to_string(), "/T", "/F"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(0x0800_0000)
+                .status();
+        }
+    }
 }
 
 async fn kill_tree(child: &mut Child) {
@@ -243,6 +266,27 @@ async fn kill_tree(child: &mut Child) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Dropping the future (what Kill does) must stop grandchildren too, not just the CLI.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn dropping_a_run_kills_the_process_tree() {
+        let dir = std::env::temp_dir().join(format!("magi_kill_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("survived.txt");
+        let _ = std::fs::remove_file(&marker);
+        std::fs::write(
+            dir.join("child.cmd"),
+            "@ping -n 5 127.0.0.1 >nul\r\n@echo x> survived.txt\r\n",
+        )
+        .unwrap();
+        let cmd: Vec<String> = ["cmd", "/C", "cmd /C .\\child.cmd"].map(String::from).to_vec();
+        let run = stream_process(&cmd, &dir, None, Duration::from_secs(60), |_| {});
+        assert!(tokio::time::timeout(Duration::from_secs(1), run).await.is_err());
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        assert!(!marker.exists(), "grandchild kept running after drop");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn test_hit_limit_cases() {

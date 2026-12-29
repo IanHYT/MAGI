@@ -8,6 +8,9 @@ use serde_json::Value;
 
 use crate::base::{find_in_path, parse_json_line, stream_process, OnEvent, RunResult, Runner, RunnerError};
 
+/// Headless `agy -p` cannot prompt, so it auto-denies every MCP call. Allow only our own server.
+const AGY_SESSION_SETTINGS: &str = r#"{"permissions":{"allow":["mcp(harness/*)"]}}"#;
+
 /// Gemini-only model selection for Antigravity by task strength.
 pub fn gemini_model_for_strength(strength: &str) -> &'static str {
     match strength.to_lowercase().as_str() {
@@ -69,6 +72,11 @@ impl Runner for AntigravityRunner {
         let target = cwd.join(".agents").join("mcp_config.json");
         if let Some(parent) = target.parent() {
             tokio::fs::create_dir_all(parent).await?;
+            // Keep our generated config out of the agent's `git add -A`.
+            let ignore = parent.join(".gitignore");
+            if !ignore.exists() {
+                tokio::fs::write(&ignore, "*\n").await?;
+            }
         }
         tokio::fs::write(&target, serde_json::to_string(&parsed_cfg)?).await?;
 
@@ -80,6 +88,8 @@ impl Runner for AntigravityRunner {
             "stream-json".into(),
             "--print-timeout".into(),
             format!("{}s", timeout.as_secs()),
+            "--settings".into(),
+            AGY_SESSION_SETTINGS.into(),
         ];
         if let Some(ref model) = self.model {
             cmd.push("--model".into());

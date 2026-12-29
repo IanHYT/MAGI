@@ -723,6 +723,14 @@ fn build_orchestrator_with(
     .map_err(|e| e.to_string())
 }
 
+struct AbortOnDrop(tauri::async_runtime::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_agent_task(
     app: AppHandle,
@@ -853,16 +861,17 @@ fn spawn_agent_task(
         let poll_repo = repo.clone();
         let poll_store = store.clone();
         let poll_usage = Arc::clone(&usage);
-        let poll_task = tauri::async_runtime::spawn(async move {
+        // Stops on drop, so killing this task also stops its poller.
+        let poll_task = AbortOnDrop(tauri::async_runtime::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(2));
             loop {
                 ticker.tick().await;
                 emit_state(&poll_app, &poll_repo, &poll_store, &poll_usage);
             }
-        });
+        }));
 
         let result = orch.run_task(task_id, &agent_bg).await;
-        poll_task.abort();
+        drop(poll_task);
 
         match result {
             Ok(task) => {
@@ -1047,6 +1056,31 @@ fn save_tree_snapshot(app: AppHandle, state: State<'_, AppState>) -> Result<Valu
     }))
 }
 
+/// Set Repo may only `git init` an existing, empty folder. Anything else would either
+/// create a project out of a typo or commit every file already in the folder.
+fn check_repo_target(repo: &Path) -> Result<(), String> {
+    if !repo.is_dir() {
+        return Err(format!(
+            "{} does not exist. Create the folder first (Browse can do this).",
+            repo.display()
+        ));
+    }
+    if repo.join(".git").exists() {
+        return Ok(());
+    }
+    let empty = std::fs::read_dir(repo)
+        .map_err(|e| format!("cannot read {}: {e}", repo.display()))?
+        .next()
+        .is_none();
+    if !empty {
+        return Err(format!(
+            "{} is not a git repository and is not empty. Run `git init` there yourself if you want MAGI to use it.",
+            repo.display()
+        ));
+    }
+    Ok(())
+}
+
 #[tauri::command]
 fn set_repo(app: AppHandle, state: State<'_, AppState>, path: String) -> Result<Value, String> {
     let trimmed = path.trim();
@@ -1054,8 +1088,7 @@ fn set_repo(app: AppHandle, state: State<'_, AppState>, path: String) -> Result<
         return Err("repo path cannot be empty".to_string());
     }
     let repo = PathBuf::from(trimmed);
-    std::fs::create_dir_all(&repo)
-        .map_err(|e| format!("failed to create directory {}: {e}", repo.display()))?;
+    check_repo_target(&repo)?;
     if !repo.join(".git").exists() {
         git_cmd(&repo, &["init", "-b", "main"])?;
         let readme = repo.join("README.md");
@@ -1147,26 +1180,29 @@ async fn decide_task(
     note: Option<String>,
 ) -> Result<Value, String> {
     let (repo, db_path, store) = state.ctx_clone()?;
+
+    // If the orchestrator is already waiting on this decision, only hand it the answer:
+    // it records the decision itself, and recording it twice fails the task.
+    let awaiting = store
+        .get_task(task_id)
+        .map_err(|e| e.to_string())?
+        .is_some_and(|t| t.status == "needs_input" || t.status == "blocked");
+    if awaiting {
+        if let Some(tx) = state.pending_ask.lock().await.remove(&task_id) {
+            let reply = match note.as_deref() {
+                Some(n) if !n.trim().is_empty() => format!("{decision}: {n}"),
+                _ => decision,
+            };
+            let _ = tx.send(reply);
+            return Ok(json!({ "ok": true }));
+        }
+    }
+
     let res = store
         .decide(task_id, &decision, note.as_deref())
         .map_err(|e| e.to_string())?;
 
-    let pending = Arc::clone(&state.pending_ask);
-    let tx_opt = {
-        let mut guard = pending.lock().await;
-        guard.remove(&task_id)
-    };
-    let had_pending = tx_opt.is_some();
-    if let Some(tx) = tx_opt {
-        let reply = match note.as_deref() {
-            Some(n) if !n.trim().is_empty() => format!("{decision}: {n}"),
-            _ => decision,
-        };
-        let _ = tx.send(reply);
-    }
-
-    if !had_pending
-        && res.get("ok").and_then(|v| v.as_bool()) == Some(true)
+    if res.get("ok").and_then(|v| v.as_bool()) == Some(true)
         && res.pointer("/task/status").and_then(|v| v.as_str()) == Some("in_progress")
     {
         let already_running = state
@@ -1938,6 +1974,16 @@ fn set_coordinator_mode(
     Ok(json!({ "ok": true, "coordinator_mode": normalized }))
 }
 
+/// True when Claude's whole output is a limit/API notice rather than an answer.
+/// Answers that merely talk about rate limits or quotas must get through.
+fn is_limit_notice(stdout: &str) -> bool {
+    let low = stdout.trim().to_lowercase().replace('’', "'");
+    low.len() < 200
+        && (low.starts_with("you've hit your")
+            || low.starts_with("api error:")
+            || low.contains("usage limit reached"))
+}
+
 async fn run_claude_text(
     prompt: &str,
     model: &str,
@@ -1980,12 +2026,7 @@ async fn run_claude_text_in(
         return None;
     };
     let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    let stderr_low = String::from_utf8_lossy(&out.stderr).to_lowercase();
-    let out_low = stdout.to_lowercase();
-    let hit_limit = ["rate limit", "quota", "overloaded", "limit reached", "hit your limit"]
-        .iter()
-        .any(|kw| stderr_low.contains(kw) || out_low.contains(kw));
-    if out.status.success() && !stdout.is_empty() && !hit_limit {
+    if out.status.success() && !stdout.is_empty() && !is_limit_notice(&stdout) {
         spawn_claude_usage_refresh(Arc::clone(usage));
         Some(stdout)
     } else {
@@ -2484,12 +2525,15 @@ async fn kill_task_tree(
     if !kill_ids.contains(&task_id) {
         kill_ids.push(task_id);
     }
-    if let Ok(mut g) = state.running_tasks.lock() {
-        for id in &kill_ids {
-            if let Some(handle) = g.remove(id) {
-                handle.abort();
-            }
-        }
+    let handles: Vec<_> = state
+        .running_tasks
+        .lock()
+        .map(|mut g| kill_ids.iter().filter_map(|id| g.remove(id)).collect())
+        .unwrap_or_default();
+    for handle in handles {
+        handle.abort();
+        // Wait until the task is really gone (agent processes killed) before removing worktrees.
+        let _ = handle.await;
     }
     {
         let mut guard = state.pending_ask.lock().await;
@@ -2670,6 +2714,27 @@ mod tests {
         assert!(traversed.is_none(), "path traversal must be blocked");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn set_repo_only_initialises_empty_folders() {
+        let dir = std::env::temp_dir().join(format!("magi_target_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(check_repo_target(&dir).is_err(), "missing folder");
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(check_repo_target(&dir).is_ok(), "empty folder");
+        std::fs::write(dir.join("notes.txt"), "x").unwrap();
+        assert!(check_repo_target(&dir).is_err(), "non-empty, no git");
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        assert!(check_repo_target(&dir).is_ok(), "existing repo");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn limit_notice_is_not_triggered_by_answers_about_limits() {
+        assert!(is_limit_notice("You've hit your limit · resets 9pm"));
+        assert!(is_limit_notice("Claude AI usage limit reached|1700000000"));
+        assert!(!is_limit_notice("A rate limit caps requests; a quota caps total usage."));
     }
 
     #[test]
