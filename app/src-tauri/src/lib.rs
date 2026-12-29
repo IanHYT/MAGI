@@ -1776,7 +1776,42 @@ fn build_repo_context_for_chat(repo: &Path, messages: &[magi_runners::ChatMessag
     out
 }
 
-fn build_balthasar_system_prompt(
+async fn run_codegraph_explore(repo: &Path, query: &str) -> Option<String> {
+    if !repo.join(".codegraph").exists() {
+        return None;
+    }
+    let short_q: String = query.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(180).collect();
+    if short_q.is_empty() {
+        return None;
+    }
+    let exe = if cfg!(windows) { "codegraph.cmd" } else { "codegraph" };
+    let mut cmd = tokio::process::Command::new(exe);
+    cmd.args(["explore", &short_q])
+        .current_dir(repo)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
+
+    let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(10), cmd.output()).await else {
+        return None;
+    };
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if text.is_empty() {
+        return None;
+    }
+    let mut clipped: String = text.chars().take(4000).collect();
+    if text.chars().count() > 4000 {
+        clipped.push_str("\n... [truncated]");
+    }
+    Some(clipped)
+}
+
+async fn build_balthasar_system_prompt(
     repo: &Path,
     store: &Store,
     messages: &[magi_runners::ChatMessage],
@@ -1812,18 +1847,30 @@ fn build_balthasar_system_prompt(
         format!("\n\nRepo context (MAGI.md):\n{}", magi_ctx.trim())
     };
     let repo_block = build_repo_context_for_chat(repo, messages);
+    let latest_user = messages
+        .iter()
+        .rev()
+        .find(|m| m.role == "user")
+        .map(|m| m.content.as_str())
+        .unwrap_or("");
+    let cg_block = match run_codegraph_explore(repo, latest_user).await {
+        Some(cg) => format!("\n\nCodeGraph explore:\n{cg}"),
+        None => String::new(),
+    };
     format!(
         "You are BALTHASAR-1, the coordinator and repo-inspection chat for the MAGI multi-agent harness. \
-        You CAN view the active repo's file list and file contents provided in Repo snapshot / File contents below — never claim you cannot view or read files. \
-        Report exact file names, contents, and task statuses concisely from the provided data. \
+        You CAN view the active repo's file list, file contents, and CodeGraph explore output provided below — never claim you cannot view or read files. \
+        Report exact file names, contents, symbols, and task statuses concisely from the provided data. \
+        If a codebase or question is too large or complex for you to analyze alone, honestly say so and suggest clicking 'Plan & Delegate' so you can dispatch Claude/Antigravity to scout & summarize the relevant modules first. \
         If the user asks about a file whose contents are not attached below, tell them the exact path from the file list to ask for. \
         You cannot edit files or start subagents directly from plain chat; tell the user to click a task tree to approve/run it or use 'Plan & Delegate' for changes.\n\
-        Live state — Active repo: {} | Power mode: {} | Current tasks: {}{}{}",
+        Live state — Active repo: {} | Power mode: {} | Current tasks: {}{}{}{}",
         repo.to_string_lossy(),
         power_mode,
         task_lines,
         magi_block,
-        repo_block
+        repo_block,
+        cg_block
     )
 }
 
@@ -1904,7 +1951,7 @@ async fn local_chat(
     messages: Vec<magi_runners::ChatMessage>,
 ) -> Result<Value, String> {
     let (repo, _db, store) = state.ctx_clone()?;
-    let system = build_balthasar_system_prompt(&repo, &store, &messages);
+    let system = build_balthasar_system_prompt(&repo, &store, &messages).await;
     if coordinator_mode(&store) == "claude" {
         let mut prompt = system.clone();
         prompt.push_str("\n\nConversation:\n");
@@ -1952,7 +1999,7 @@ async fn escalate_haiku(
     messages: Vec<magi_runners::ChatMessage>,
 ) -> Result<Value, String> {
     let (repo, _db, store) = state.ctx_clone()?;
-    let system = build_balthasar_system_prompt(&repo, &store, &messages);
+    let system = build_balthasar_system_prompt(&repo, &store, &messages).await;
 
     let mut prompt = system.clone();
     prompt.push_str("\n\nConversation:\n");
@@ -1998,9 +2045,13 @@ async fn plan_goal(
         let decomp_prompt = format!(
             "You are BALTHASAR-1, the router for a multi-agent coding harness. \
             If the user message is casual conversation, a greeting, or a simple question needing NO code changes or subagents, reply ONLY with []. \
-            Otherwise, break the coding/build goal into at most 4 implementation subtasks (assigned to 'claude') \
-            plus 1 final test-suite & verification subtask (assigned to 'antigravity'), replying ONLY with a JSON array \
-            of objects having keys: 'title' (string), 'description' (string), \
+            Use the MINIMUM number of subtasks needed: prefer 1 'claude' subtask for small or single-file builds; \
+            only split into 2-4 'claude' subtasks when changes genuinely span separate modules/files. \
+            If the goal is too complex or targets a large unfamiliar codebase (like a massive Roblox game) to plan safely without reading it first, \
+            return 1-2 read-only scout/recon subtasks (title starting with 'Scout:' or 'Recon:', assigned to 'claude' and/or 'antigravity', strength 'light' or 'medium') \
+            instructing them to inspect the relevant files/CodeGraph and post a concise architectural summary via post_update. \
+            Otherwise, end with 1 concise test-suite & verification subtask assigned to 'antigravity' (strength 'light' or 'medium' for simple tests). \
+            Reply ONLY with a JSON array of objects having keys: 'title' (string), 'description' (string), \
             'agent' ('claude', 'antigravity', or 'local'), and 'strength' ('light', 'medium', or 'heavy').\n\nGoal: {goal}"
         );
         if let Some(raw) = run_claude_text(&decomp_prompt, "sonnet", 120, &state.usage).await {

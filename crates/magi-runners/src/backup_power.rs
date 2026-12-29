@@ -172,6 +172,16 @@ pub fn ensure_test_suite_subtask(goal: &str, subtasks: &mut Vec<Subtask>) {
     if subtasks.is_empty() {
         return;
     }
+    let all_recon = subtasks.iter().all(|s| {
+        let title = s.title.to_lowercase();
+        title.contains("scout")
+            || title.contains("recon")
+            || title.contains("summarize")
+            || title.contains("research")
+    });
+    if all_recon {
+        return;
+    }
     let has_agy_test = subtasks.iter().any(|s| {
         let title = s.title.to_lowercase();
         s.agent == "antigravity"
@@ -489,13 +499,17 @@ impl BackupPowerRouter {
         Err(BackupPowerError::AllFailed(errors.join("; ")))
     }
 
-        pub async fn decompose(&self, goal: &str) -> Result<(String, Vec<Subtask>), BackupPowerError> {
+    pub async fn decompose(&self, goal: &str) -> Result<(String, Vec<Subtask>), BackupPowerError> {
         let system = "You are BALTHASAR-1, the router for a multi-agent coding harness. \
             If the user message is casual conversation, a greeting (e.g. 'what's up', 'hi', 'thanks'), \
             or a simple question that needs NO code changes or subagents, reply ONLY with []. \
-            Otherwise, break the coding/build goal into at most 4 implementation subtasks (assigned to 'claude') \
-            plus 1 final test-suite & verification subtask (assigned to 'antigravity'), replying ONLY with a JSON array \
-            of objects having keys: 'title' (string), 'description' (string), \
+            Use the MINIMUM number of subtasks needed: prefer 1 'claude' subtask for small or single-file builds; \
+            only split into 2-4 'claude' subtasks when changes genuinely span separate modules/files. \
+            If the goal is too complex or targets a large unfamiliar codebase (like a massive Roblox game) to plan safely without reading it first, \
+            honestly acknowledge that by returning 1-2 read-only scout/recon subtasks (title starting with 'Scout:' or 'Recon:', assigned to 'claude' and/or 'antigravity', strength 'light' or 'medium') \
+            instructing them to inspect the relevant files/CodeGraph and post a concise architectural summary via post_update so you can plan implementation with real facts. \
+            Otherwise, end with 1 concise test-suite & verification subtask assigned to 'antigravity' (strength 'light' or 'medium' for simple tests). \
+            Reply ONLY with a JSON array of objects having keys: 'title' (string), 'description' (string), \
             'agent' ('claude', 'antigravity', or 'local'), and 'strength' ('light', 'medium', or 'heavy'). /no_think";
         let messages = [ChatMessage {
             role: "user".to_string(),
@@ -734,6 +748,26 @@ mod tests {
         assert_eq!(tasks.len(), 2);
         assert_eq!(tasks[1].agent, "antigravity");
         assert!(tasks[1].title.to_lowercase().contains("test suite"));
+    }
+
+    #[test]
+    fn test_ensure_test_suite_skips_pure_recon_plan() {
+        let mut tasks = vec![
+            Subtask {
+                title: "Scout: map Roblox inventory modules".into(),
+                description: "Read relevant files and summarize via post_update".into(),
+                agent: "claude".into(),
+                strength: "light".into(),
+            },
+            Subtask {
+                title: "Recon: check egg hatch flow".into(),
+                description: "Inspect codegraph and report dependencies".into(),
+                agent: "antigravity".into(),
+                strength: "medium".into(),
+            },
+        ];
+        ensure_test_suite_subtask("refactor huge roblox repo", &mut tasks);
+        assert_eq!(tasks.len(), 2);
     }
 
     #[test]
