@@ -1673,12 +1673,11 @@ fn build_repo_context_for_chat(repo: &Path, messages: &[magi_runners::ChatMessag
     out
 }
 
-#[tauri::command]
-async fn local_chat(
-    state: State<'_, AppState>,
-    messages: Vec<magi_runners::ChatMessage>,
-) -> Result<Value, String> {
-    let (repo, _db, store) = state.ctx_clone()?;
+fn build_balthasar_system_prompt(
+    repo: &Path,
+    store: &Store,
+    messages: &[magi_runners::ChatMessage],
+) -> String {
     let power_mode = store.get_power_mode().unwrap_or_else(|_| "normal".to_string());
     let tasks = store.list_tasks(None, None).unwrap_or_default();
     let task_lines = if tasks.is_empty() {
@@ -1709,8 +1708,8 @@ async fn local_chat(
     } else {
         format!("\n\nRepo context (MAGI.md):\n{}", magi_ctx.trim())
     };
-    let repo_block = build_repo_context_for_chat(&repo, &messages);
-    let system = format!(
+    let repo_block = build_repo_context_for_chat(repo, messages);
+    format!(
         "You are BALTHASAR-1, the coordinator and repo-inspection chat for the MAGI multi-agent harness. \
         You CAN view the active repo's file list and file contents provided in Repo snapshot / File contents below — never claim you cannot view or read files. \
         Report exact file names, contents, and task statuses concisely from the provided data. \
@@ -1722,16 +1721,93 @@ async fn local_chat(
         task_lines,
         magi_block,
         repo_block
-    );
+    )
+}
+
+#[tauri::command]
+async fn local_chat(
+    state: State<'_, AppState>,
+    messages: Vec<magi_runners::ChatMessage>,
+) -> Result<Value, String> {
+    let (repo, _db, store) = state.ctx_clone()?;
+    let system = build_balthasar_system_prompt(&repo, &store, &messages);
     let router = BackupPowerRouter::new(Some(resolve_providers(&repo, &store)));
-    let (provider, reply) = router
-        .chat(&messages, Some(&system), 2048, Duration::from_secs(300))
+    let (provider, reply, truncated) = router
+        .chat_with_options(&messages, Some(&system), 4096, Duration::from_secs(300), None)
         .await
         .map_err(|e| e.to_string())?;
     Ok(json!({
         "ok": true,
         "provider": provider,
         "reply": reply,
+        "truncated": truncated,
+    }))
+}
+
+#[tauri::command]
+async fn escalate_haiku(
+    state: State<'_, AppState>,
+    messages: Vec<magi_runners::ChatMessage>,
+) -> Result<Value, String> {
+    let (repo, _db, store) = state.ctx_clone()?;
+    let system = build_balthasar_system_prompt(&repo, &store, &messages);
+
+    let out_of_quota = state
+        .usage
+        .lock()
+        .ok()
+        .and_then(|g| g.claude_limits.clone())
+        .map(|l| l.session_pct == Some(100) || l.week_pct == Some(100))
+        .unwrap_or(false);
+
+    if !out_of_quota {
+        let mut prompt = system.clone();
+        prompt.push_str("\n\nConversation:\n");
+        for m in &messages {
+            prompt.push_str(&format!("{}: {}\n", m.role.to_uppercase(), m.content));
+        }
+        prompt.push_str("\nAnswer the user concisely and directly.");
+
+        let mut cmd = tokio::process::Command::new("claude");
+        cmd.args(["-p", &prompt, "--model", "haiku", "--output-format", "text"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        #[cfg(windows)]
+        cmd.creation_flags(0x0800_0000);
+
+        if let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(90), cmd.output()).await {
+            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let stderr_low = String::from_utf8_lossy(&out.stderr).to_lowercase();
+            let out_low = stdout.to_lowercase();
+            let hit_limit = ["rate limit", "quota", "overloaded", "limit reached", "hit your limit"]
+                .iter()
+                .any(|kw| stderr_low.contains(kw) || out_low.contains(kw));
+            if out.status.success() && !stdout.is_empty() && !hit_limit {
+                spawn_claude_usage_refresh(Arc::clone(&state.usage));
+                return Ok(json!({
+                    "ok": true,
+                    "provider": "HAIKU",
+                    "reply": stdout,
+                    "failsafe": false,
+                    "truncated": false,
+                }));
+            }
+        }
+    }
+
+    // Omega Failsafe: Claude out of quota or unavailable -> local Ollama with thinking OFF
+    let router = BackupPowerRouter::new(Some(resolve_providers(&repo, &store)));
+    let (_provider, reply, truncated) = router
+        .chat_with_options(&messages, Some(&system), 4096, Duration::from_secs(300), Some(false))
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(json!({
+        "ok": true,
+        "provider": "OMEGA FAILSAFE (LOCAL NO-THINK)",
+        "reply": reply,
+        "failsafe": true,
+        "truncated": truncated,
     }))
 }
 
@@ -1990,6 +2066,7 @@ pub fn run() {
             set_auto_codegraph,
             index_codegraph,
             local_chat,
+            escalate_haiku,
             plan_goal,
             kill_task_tree,
             run_task,

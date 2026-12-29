@@ -305,6 +305,20 @@ impl BackupPowerRouter {
         max_tokens: u32,
         timeout: Duration,
     ) -> Result<(String, String), BackupPowerError> {
+        let (provider, text, _truncated) = self
+            .chat_with_options(messages, system, max_tokens, timeout, None)
+            .await?;
+        Ok((provider, text))
+    }
+
+    pub async fn chat_with_options(
+        &self,
+        messages: &[ChatMessage],
+        system: Option<&str>,
+        max_tokens: u32,
+        timeout: Duration,
+        think: Option<bool>,
+    ) -> Result<(String, String, bool), BackupPowerError> {
         let mut full_messages = Vec::with_capacity(messages.len() + 1);
         if let Some(sys) = system {
             full_messages.push(ChatMessage {
@@ -345,11 +359,24 @@ impl BackupPowerRouter {
                 "{}/chat/completions",
                 provider.base_url.trim_end_matches('/')
             );
-            let body = serde_json::json!({
+            let mut req_messages = full_messages.clone();
+            if think == Some(false) && provider.name == "ollama" {
+                if let Some(last) = req_messages.iter_mut().rev().find(|m| m.role == "user") {
+                    if !last.content.starts_with("/no_think") {
+                        last.content = format!("/no_think\n{}", last.content);
+                    }
+                }
+            }
+            let mut body = serde_json::json!({
                 "model": provider.model,
-                "messages": full_messages,
+                "messages": req_messages,
                 "max_tokens": max_tokens,
             });
+            if let Some(t) = think {
+                if provider.name == "ollama" {
+                    body["think"] = serde_json::json!(t);
+                }
+            }
 
             let resp_res = self
                 .client
@@ -422,7 +449,11 @@ impl BackupPowerRouter {
                                 .trim()
                                 .to_string();
                         }
-                        return Ok((provider.name, text));
+                        let truncated = payload
+                            .pointer("/choices/0/finish_reason")
+                            .and_then(|v| v.as_str())
+                            == Some("length");
+                        return Ok((provider.name, text, truncated));
                     }
                 }
             }

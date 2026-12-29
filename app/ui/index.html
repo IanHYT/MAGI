@@ -1930,15 +1930,23 @@ function refreshDrawer() {
 
     const p = el.pending;
     const busy = Boolean(el.optBusy || (el.taskId != null && PENDING_OPT_TASKS.has(el.taskId)));
-    ctxEl.className = p ? (p.kind || 'warn') : '';
-    ctxEl.textContent = p ? p.ask : 'Nothing needs you here. You can still message this agent.';
+    if (el.isBalthasarTree && !p) {
+      ctxEl.className = el.truncated ? 'warn' : '';
+      ctxEl.textContent = el.truncated
+        ? 'Local model hit max_tokens — escalate to Claude Haiku for a complete answer.'
+        : 'Local thinking active. Escalate to Haiku if you want deeper/faster reasoning.';
+      optsEl.innerHTML = `<button data-escalate="haiku" class="${el.truncated ? 'opt-ok' : ''}"${el.escalateBusy ? ' disabled' : ''}>${el.escalateBusy ? 'Escalating…' : 'Escalate to Haiku'}</button>`;
+    } else {
+      ctxEl.className = p ? (p.kind || 'warn') : '';
+      ctxEl.textContent = p ? p.ask : 'Nothing needs you here. You can still message this agent.';
 
-    optsEl.innerHTML = p
-      ? p.options.map(o => {
-          const cls = /^(Approve|Retry|Run Claude|approve|retry)$/i.test(o) ? 'opt-ok' : /^(Reject|Abort branch|reject|abort)$/i.test(o) ? 'opt-bad' : '';
-          return `<button data-opt="${escapeHtml(o)}" class="${cls}"${busy ? ' disabled' : ''}>${escapeHtml(o)}</button>`;
-        }).join('')
-      : '';
+      optsEl.innerHTML = p
+        ? p.options.map(o => {
+            const cls = /^(Approve|Retry|Run Claude|approve|retry)$/i.test(o) ? 'opt-ok' : /^(Reject|Abort branch|reject|abort)$/i.test(o) ? 'opt-bad' : '';
+            return `<button data-opt="${escapeHtml(o)}" class="${cls}"${busy ? ' disabled' : ''}>${escapeHtml(o)}</button>`;
+          }).join('')
+        : '';
+    }
 
     renderLogList(logEl, el.logs);
   } else if (drawerTarget.kind === 'branches') {
@@ -2085,6 +2093,37 @@ function escapeHtml(str) {
 
 $('d-opts').onclick = e => {
   if (!drawerTarget) return;
+  if (e.target.dataset.escalate === 'haiku' && drawerTarget.kind === 'tree') {
+    const el = drawerTarget.ref;
+    if (!el.isBalthasarTree || el.escalateBusy) return;
+    el.escalateBusy = true;
+    e.target.disabled = true;
+    e.target.textContent = 'Escalating…';
+    const history = Array.isArray(el.treeHistory) ? el.treeHistory : [];
+    const invokePromise = window.MAGI_BRIDGE.isTauri
+      ? window.MAGI_BRIDGE.invoke('escalate_haiku', { messages: history })
+      : Promise.resolve({ ok: true, provider: 'HAIKU (DEMO)', reply: 'Demo Haiku escalated reply.', failsafe: false, truncated: false });
+    invokePromise
+      .then(res => {
+        const provider = (res && res.provider) ? res.provider.toUpperCase() : 'HAIKU';
+        const reply = (res && res.reply) ? res.reply : '(empty reply)';
+        const lvl = (res && res.failsafe) ? 'warn' : 'ok';
+        el.truncated = Boolean(res && res.truncated);
+        el.treeHistory.push({ role: 'assistant', content: reply });
+        el.logs.push({ ts: ts(), msg: `[${provider}] ${reply}`, lvl });
+        termLog('BALTHASAR • 1', provider, reply.replace(/\s+/g, ' ').slice(0, 140), lvl);
+      })
+      .catch(err => {
+        el.logs.push({ ts: ts(), msg: `[ESCALATE ERROR] ${err}`, lvl: 'err' });
+        termLog('BALTHASAR • 1', 'HAIKU ERR', String(err), 'err');
+      })
+      .finally(() => {
+        el.escalateBusy = false;
+        refreshDrawer();
+      });
+    return;
+  }
+
   const opt = e.target.dataset.opt;
   if (opt && drawerTarget.kind === 'tree') {
     const el = drawerTarget.ref;
@@ -2169,9 +2208,10 @@ function sendChat() {
           .then(res => {
             const provider = (res && res.provider) ? res.provider.toUpperCase() : 'LOCAL';
             const reply = (res && res.reply) ? res.reply : '(empty reply)';
+            el.truncated = Boolean(res && res.truncated);
             el.treeHistory.push({ role: 'assistant', content: reply });
-            el.logs.push({ ts: ts(), msg: `[${provider}] ${reply}`, lvl: '' });
-            termLog('BALTHASAR • 1', provider, reply.replace(/\s+/g, ' ').slice(0, 140), 'ok');
+            el.logs.push({ ts: ts(), msg: `[${provider}] ${reply}`, lvl: el.truncated ? 'warn' : '' });
+            termLog('BALTHASAR • 1', provider, reply.replace(/\s+/g, ' ').slice(0, 140), el.truncated ? 'warn' : 'ok');
             if (drawerTarget && drawerTarget.kind === 'tree' && drawerTarget.ref === el) {
               refreshDrawer();
             }
@@ -2593,6 +2633,8 @@ function startBalthasarTree(mode, goal) {
   const tree = makeTree(shortTitle, 'BALTHASAR • 1', stages, 'root');
   tree.classList.add('balthasar-live-tree');
   tree.isBalthasarTree = true;
+  tree.truncated = false;
+  tree.escalateBusy = false;
   tree.pending = null;
   tree.treeHistory = [{ role: 'user', content: goal }];
   const setSt = (i, cls, label, w) => {
@@ -2624,12 +2666,13 @@ function startBalthasarTree(mode, goal) {
 
   return {
     tree,
-    reply(providerLabel, replyText, lvl = '') {
+    reply(providerLabel, replyText, lvl = '', truncated = false) {
+      tree.truncated = Boolean(truncated);
       if (lvl !== 'err') {
         tree.treeHistory.push({ role: 'assistant', content: replyText });
       }
-      tree.logs.push({ ts: ts(), msg: `[${providerLabel}] ${replyText}`, lvl });
-      termLog('BALTHASAR • 1', providerLabel, replyText.replace(/\s+/g, ' ').slice(0, 140), lvl === 'err' ? 'err' : 'ok');
+      tree.logs.push({ ts: ts(), msg: `[${providerLabel}] ${replyText}`, lvl: lvl || (tree.truncated ? 'warn' : '') });
+      termLog('BALTHASAR • 1', providerLabel, replyText.replace(/\s+/g, ' ').slice(0, 140), lvl === 'err' ? 'err' : (tree.truncated ? 'warn' : 'ok'));
       openDrawerForTree(tree);
     },
     finishOk(providerLabel) {
@@ -2720,7 +2763,7 @@ async function sendToBalthasar() {
     const reply = (res && res.reply) ? res.reply : '(empty reply)';
     BALTHASAR_HISTORY.push({ role: 'assistant', content: reply });
     bTree.finishOk(provider);
-    bTree.reply(provider, reply);
+    bTree.reply(provider, reply, '', Boolean(res && res.truncated));
   } catch (err) {
     bTree.finishFail(String(err));
     bTree.reply('ERROR', String(err), 'err');
@@ -2765,7 +2808,7 @@ async function planWithBalthasar() {
       const chatRes = await window.MAGI_BRIDGE.invoke('local_chat', { messages: bTree.tree.treeHistory });
       const reply = (chatRes && chatRes.reply) ? chatRes.reply : '(empty reply)';
       BALTHASAR_HISTORY.push({ role: 'assistant', content: reply });
-      bTree.reply(provider, reply);
+      bTree.reply(provider, reply, '', Boolean(chatRes && chatRes.truncated));
       return;
     }
     const count = (res && Array.isArray(res.subtasks)) ? res.subtasks.length : 0;
