@@ -940,7 +940,6 @@
     border: 2px solid var(--amber);
     padding: 10px;
     background: #000;
-    animation: boot .35s steps(4);
     overflow: hidden;
   }
 
@@ -1182,18 +1181,16 @@
 
   .tree.alert-y {
     border-color: var(--yellow);
-    animation: bY .8s infinite step-end;
   }
 
   .tree.alert-r {
     border-color: var(--red);
-    animation: bR .6s infinite step-end;
   }
 
   @keyframes bY { 50% { border-color: #3a3000; } }
   @keyframes bR { 50% { border-color: #3a0000; } }
 
-  .stage.ping .bar { animation: ping .6s 2; }
+  .stage.ping .bar { animation: none; }
   @keyframes ping { 50% { background: #fff; } }
 
   /* ================= RIGHT SLIDE-OUT DRAWER ================= */
