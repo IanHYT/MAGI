@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Quota Countdown (mockup)</title>
+<style>
+html { background:#000; min-height:100vh; }
+body { margin:15px; font-family:'Lucida Console',monospace; }
+.panel { max-width:760px; margin:0 auto; aspect-ratio:16/9; container-type:size; position:relative; overflow:hidden; border:2px solid #ff8d00;
+  background:linear-gradient(75deg,#000 0 38%,transparent 38%), linear-gradient(160deg,#d11 0%,#ff8d00 35%,#f5e400 60%,#35c25a 100%); }
+.panel::before { content:''; position:absolute; inset:0; background:#000; clip-path:polygon(0 0,100% 0,100% 100%,18% 100%,3% 22%,0 22%); opacity:.0; }
+.inner { position:absolute; inset:4cqh 3cqw; display:flex; flex-direction:column; gap:3cqh; }
+.label { color:#ff8d00; font:bold 4cqh 'Lucida Console',monospace; letter-spacing:.08em; background:#000; align-self:flex-start; padding:.5cqh 1.5cqw; }
+.row { background:#000; border:2px solid #ff8d00; padding:2cqh 2cqw; display:grid; grid-template-columns:auto 1fr; align-items:center; column-gap:3cqw; }
+.name { color:#ff8d00; font:bold 4.5cqh 'Lucida Console',monospace; width:19cqw; }
+.name small { display:block; font-weight:normal; font-size:2.6cqh; opacity:.8; }
+.time { color:#ffb000; font:bold 15cqh 'Lucida Console',monospace; text-shadow:0 0 1.2cqh #ff8d00; letter-spacing:.02em; white-space:nowrap; }
+.time .ms { font-size:7cqh; color:#ff8d00; }
+.bar { grid-column:1/3; height:2cqh; margin-top:1.5cqh; background:#1f1203; border:1px solid #ff8d00; }
+.bar i { display:block; height:100%; background:repeating-linear-gradient(90deg,#ff8d00 0 6px,#000 6px 8px); }
+.state { display:flex; gap:1.5cqw; background:#000; padding:1cqh 1.5cqw; align-self:flex-start; }
+.state span { border:2px solid #a41413; color:#a41413; font:bold 3cqh 'Lucida Console',monospace; padding:.4cqh 1.2cqw; }
+.state span.on { background:#a41413; color:#000; }
+.state span.on.ok { background:#52e691; border-color:#52e691; }
+.state span.on.warn { background:#ff8d00; border-color:#ff8d00; }
+@keyframes flicker { 50% { opacity:0; } }
+.crit .time { animation:flicker .5s infinite step-end; color:#ff3b30; text-shadow:0 0 1.2cqh #a41413; }
+.note { max-width:760px; margin:10px auto; color:#ff8d00; font-size:12px; opacity:.8; }
+</style>
+</head>
+<body>
+<div class="panel"><div class="inner">
+  <div class="label">QUOTA RESET COUNTDOWN</div>
+  <div class="row" id="row-agy"><div class="name">ANTIGRAVITY<small>plan window</small></div><div class="time" id="t-agy"></div><div class="bar"><i id="b-agy"></i></div></div>
+  <div class="row" id="row-claude"><div class="name">CLAUDE CODE<small>5h session</small></div><div class="time" id="t-claude"></div><div class="bar"><i id="b-claude"></i></div></div>
+  <div class="state" id="state"><span data-s="idle">IDLE</span><span data-s="low">LOW</span><span data-s="normal">NORMAL</span><span data-s="burning">BURNING</span></div>
+</div></div>
+<div class="note">Mockup: reset times and usage are hard-coded demo values.</div>
+<script>
+const now = Date.now();
+const WINDOWS = { // resetAt = when the quota refills; usedPct = how much of it is spent
+  agy:    { resetAt: now + (3*3600+41*60+12)*1000, span: 5*3600*1000, usedPct: 38 },
+  claude: { resetAt: now + (1*3600+12*60+47)*1000, span: 5*3600*1000, usedPct: 81 },
+};
+const p2 = n => String(n).padStart(2,'0');
+function tick() {
+  let worst = 0;
+  for (const [k,w] of Object.entries(WINDOWS)) {
+    const left = Math.max(0, w.resetAt - Date.now());
+    const h = Math.floor(left/3600000), m = Math.floor(left/60000)%60, s = Math.floor(left/1000)%60, ms = Math.floor(left%1000/10);
+    document.getElementById('t-'+k).innerHTML = `${p2(h)}:${p2(m)}:${p2(s)}<span class="ms">.${p2(ms)}</span>`;
+    document.getElementById('b-'+k).style.width = w.usedPct + '%';
+    document.getElementById('row-'+k).classList.toggle('crit', w.usedPct >= 90);
+    worst = Math.max(worst, w.usedPct);
+  }
+  const s = worst >= 75 ? 'burning' : worst >= 30 ? 'normal' : worst > 0 ? 'low' : 'idle';
+  document.querySelectorAll('#state span').forEach(e => {
+    e.className = e.dataset.s === s ? 'on ' + (s === 'burning' ? '' : s === 'normal' ? 'ok' : 'warn') : '';
+  });
+  requestAnimationFrame(tick);
+}
+tick();
+</script>
+</body>
+</html>

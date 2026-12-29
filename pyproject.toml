@@ -1,0 +1,29 @@
+﻿[project]
+name = "meta-harness"
+version = "0.1.0"
+description = "Multi-agent meta-harness: shared MCP coordination server, worktree isolation, agent runners"
+requires-python = ">=3.11"
+dependencies = [
+  "fastmcp>=2.0",
+  "aiosqlite>=0.20",
+  "openai>=1.0",
+  "rich>=13",
+]
+
+[project.optional-dependencies]
+dev = ["pytest", "pytest-asyncio"]
+
+[project.scripts]
+harness-mcp = "mcp_server.server:main"
+harness = "orchestrator.cli:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+

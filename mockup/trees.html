@@ -1,0 +1,240 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Delegation Tree (mockup)</title>
+<style>
+html { background:#000; min-height:100vh; }
+body { margin:15px; font-family:'Lucida Console',monospace; color:#ff8d00; }
+h1 { font-size:14px; letter-spacing:.15em; margin:0 0 10px; }
+button { background:#1f1203; border:2px solid #ff8d00; color:#ff8d00; font-family:inherit; padding:4px 10px; cursor:pointer; margin-bottom:14px; }
+button:hover { background:#ff8d00; color:#000; }
+#canvas { display:flex; align-items:flex-start; overflow-x:auto; padding-bottom:12px; }
+.col { display:flex; flex-direction:column; gap:18px; }
+.link { align-self:stretch; width:44px; position:relative; flex:0 0 44px; }
+.link::before { content:''; position:absolute; left:0; top:60px; width:22px; border-top:2px solid #ff8d00; }
+.link::after { content:''; position:absolute; left:22px; top:60px; bottom:60px; border-left:2px solid #ff8d00; }
+.branch { display:flex; align-items:flex-start; position:relative; }
+.branch .stub { position:absolute; left:-22px; top:60px; width:22px; border-top:2px solid #ff8d00; }
+.tree { width:230px; border:2px solid #ff8d00; padding:10px; background:#000; animation:boot .4s steps(4); }
+.tree.root { width:250px; }
+@keyframes boot { from { opacity:0; transform:translateY(-8px); } }
+.tree-head { display:flex; justify-content:space-between; border-bottom:2px solid #ff8d00; padding-bottom:6px; margin-bottom:10px; font-size:11px; gap:8px; }
+.tree-head b { font-size:12px; }
+.trunk { position:relative; padding-left:24px; }
+.trunk::before { content:''; position:absolute; left:8px; top:0; bottom:0; border-left:2px solid #ff8d00; }
+.stage { position:relative; margin:0 0 9px; }
+.stage::before { content:''; position:absolute; left:-16px; top:50%; width:16px; border-top:2px solid #ff8d00; }
+.bar { height:26px; background:#082a1f; border:1px solid #1d6d52; transform:skewY(-14deg); position:relative; overflow:hidden; }
+.bar i { position:absolute; inset:0 auto 0 0; width:0; background:#25f2b4; }
+.bar span { position:absolute; inset:0; display:flex; align-items:center; justify-content:space-between; padding:0 8px; font-size:10px; font-weight:bold; text-shadow:0 0 2px #000; }
+.stage.active .bar { border-color:#25f2b4; }
+.stage.wait .bar { opacity:.45; }
+.stage.done .bar { background:#25f2b4; border-color:#25f2b4; }
+.stage.done .bar span { color:#000; text-shadow:none; }
+.stage.fail .bar { background:#a41413; border-color:#a41413; }
+.stage.fail .bar span { color:#000; text-shadow:none; }
+.stage.input .bar { background:#3a3000; border-color:#ffd400; animation:flashY .8s infinite step-end; }
+.stage.input .bar span { color:#ffd400; }
+.stage.fail .bar { animation:flashR .6s infinite step-end; }
+.stage.input, .stage.fail { cursor:pointer; }
+@keyframes flashY { 0%,100% { background:#ffd400; } 50% { background:#3a3000; } }
+@keyframes flashR { 0%,100% { background:#ff2a1f; } 50% { background:#3a0000; } }
+.tree.alert-y { border-color:#ffd400; animation:bY .8s infinite step-end; }
+.tree.alert-r { border-color:#ff2a1f; animation:bR .6s infinite step-end; }
+@keyframes bY { 50% { border-color:#3a3000; } }
+@keyframes bR { 50% { border-color:#3a0000; } }
+#term .warn { color:#ffd400; }
+#term .err { color:#ff2a1f; }
+.stage.ping .bar { animation:ping .6s 2; }
+@keyframes ping { 50% { background:#fff; } }
+.sync { font-size:9px; letter-spacing:.2em; }
+.tree-head { cursor:pointer; user-select:none; }
+.tree.collapsed .trunk { display:none; }
+.tree.collapsed .tree-head { border-bottom:0; margin-bottom:0; padding-bottom:0; }
+body { padding-bottom:190px; }
+#term { position:fixed; left:0; right:0; bottom:0; background:#000; border-top:2px solid #ff8d00; z-index:9; }
+#term-bar { display:flex; justify-content:space-between; padding:4px 12px; font-size:12px; cursor:pointer; background:repeating-linear-gradient(45deg,#000 0 10px,#211200 10px 20px); user-select:none; }
+#term-body { height:150px; overflow-y:auto; padding:6px 12px; font-size:11px; line-height:1.45; }
+#term.closed #term-body { display:none; }
+#term .ts { color:#ff8d00; opacity:.7; }
+.at { font-size:9px; font-weight:normal; opacity:.85; margin-left:auto; margin-right:8px; }
+.tree-head small { font-size:9px; opacity:.7; }
+#term .who { color:#25f2b4; }
+.stage.dead .bar { animation:none; }
+#drawer { position:fixed; top:0; right:0; bottom:0; width:380px; background:#000; border-left:2px solid #ff8d00; z-index:20; display:flex; flex-direction:column; transform:translateX(100%); transition:transform .15s steps(5); font-size:12px; }
+#drawer.open { transform:none; }
+#d-head { display:flex; justify-content:space-between; padding:8px 10px; background:repeating-linear-gradient(45deg,#000 0 10px,#211200 10px 20px); border-bottom:2px solid #ff8d00; }
+#d-close { cursor:pointer; }
+#d-ctx { padding:10px; border-bottom:1px solid #ff8d00; line-height:1.4; }
+#d-ctx.warn { color:#ffd400; } #d-ctx.err { color:#ff2a1f; }
+#d-opts { display:flex; gap:6px; flex-wrap:wrap; padding:8px 10px; }
+#d-opts:empty { display:none; }
+#d-opts button.opt-ok { border-color:#52e691; color:#52e691; }
+#d-opts button.opt-bad { border-color:#ff2a1f; color:#ff2a1f; }
+#d-log { flex:1; overflow-y:auto; padding:8px 10px; line-height:1.45; font-size:11px; }
+#d-log .warn { color:#ffd400; } #d-log .err { color:#ff2a1f; } #d-log .you { color:#25f2b4; } #d-log .ts { opacity:.6; }
+#d-chat { display:flex; gap:6px; padding:8px 10px; border-top:2px solid #ff8d00; }
+#d-chat input { flex:1; background:#1f1203; border:2px solid #ff8d00; color:#ff8d00; font-family:inherit; padding:4px; }
+.note { margin-top:10px; font-size:12px; opacity:.8; max-width:900px; }
+</style>
+</head>
+<body>
+<h1>DELEGATION TREE</h1>
+<button id="go">+ new large task</button> <button id="gof">+ new task (one branch fails)</button>
+<div id="canvas"></div>
+<div id="term"><div id="term-bar"><span>TERMINAL // all agents</span><span id="clock"></span><span id="term-toggle">[ collapse ]</span></div><div id="term-body"></div></div>
+<div id="drawer"><div id="d-head"><b id="d-title"></b><span id="d-close">[ close ]</span></div><div id="d-ctx"></div><div id="d-opts"></div><div id="d-log"></div><div id="d-chat"><input id="d-in" placeholder="message this agent..." autocomplete="off"><button id="d-send">send</button></div></div>
+<div class="note">Mockup, simulated. Click a tree header to fold it; logs live in the terminal at the bottom. A root task plans and decomposes, branches into one tree per subtask (each owned by a model), then waits for all branches to sync before integrating and hitting the human merge gate. Yellow flashing = waiting on you, red flashing = failed. Click any tree to open its chat panel with the options for that gate, the agent's log, and a message box. Live version: tasks.parent_id gives the branching; stage ticks come from post_update.</div>
+<script>
+const ts = () => new Date().toTimeString().slice(0, 8);
+function termLog(agent, title, msg, lvl = '') {
+  const b = document.getElementById('term-body'), at = b.scrollTop + b.clientHeight >= b.scrollHeight - 4;
+  const d = document.createElement('div'); d.className = lvl; d.innerHTML = `<span class="ts">${ts()}</span> <span class="who">${agent} ${title}</span> &gt; ${msg}`; b.appendChild(d);
+  if (at) b.scrollTop = b.scrollHeight;
+}
+document.getElementById('term-bar').onclick = () => { const c = document.getElementById('term').classList.toggle('closed'); document.getElementById('term-toggle').textContent = c ? '[ expand ]' : '[ collapse ]'; };
+setInterval(() => document.getElementById('clock').textContent = new Date().toLocaleString(), 1000);
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+let runNo = 1, taskNo = 1;
+
+let drawerTree = null;
+const $d = id => document.getElementById(id);
+function decide(el, ask, options) { return new Promise(resolve => { el.pending = { ask, options, resolve }; refreshDrawer(); }); }
+function openDrawer(el) { drawerTree = el; $d('drawer').classList.add('open'); refreshDrawer(); }
+function refreshDrawer() {
+  const el = drawerTree; if (!el) return;
+  $d('d-title').textContent = `${el.agentName} ${el.titleText}`;
+  const c = $d('d-ctx'), p = el.pending;
+  c.className = p ? (p.kind || 'warn') : '';
+  c.textContent = p ? p.ask : 'Nothing needs you here. You can still message this agent.';
+  $d('d-opts').innerHTML = p ? p.options.map(o => `<button data-opt="${o}" class="${/^(Approve|Retry)$/.test(o) ? 'opt-ok' : /^(Reject|Abort branch)$/.test(o) ? 'opt-bad' : ''}">${o}</button>`).join('') : '';
+  const l = $d('d-log'); l.innerHTML = el.logs.map(x => `<div class="${x.lvl}"><span class="ts">${x.ts}</span> ${x.msg}</div>`).join(''); l.scrollTop = l.scrollHeight;
+}
+$d('d-close').onclick = () => { $d('drawer').classList.remove('open'); drawerTree = null; };
+$d('d-opts').onclick = e => { const o = e.target.dataset.opt, el = drawerTree; if (!o || !el || !el.pending) return;
+  const p = el.pending; el.pending = null; el.say('you chose: ' + o, 'you'); p.resolve(o); refreshDrawer(); };
+function sendChat() { const el = drawerTree, v = $d('d-in').value.trim(); if (!el || !v) return;
+  el.hint = v; $d('d-in').value = ''; el.say('you: ' + v, 'you'); setTimeout(() => el.say('ack, noted: ' + v), 700); }
+$d('d-send').onclick = sendChat; $d('d-in').onkeydown = e => { if (e.key === 'Enter') sendChat(); };
+
+function makeTree(title, agent, stages, cls = '') {
+  const el = document.createElement('div');
+  el.className = 'tree ' + cls;
+  el.innerHTML = `<div class="tree-head"><b>${agent}</b><span>${title}<br><small>start ${ts()}</small></span></div>
+    <div class="trunk">${stages.map((s, i) => `<div class="stage wait" data-i="${i}"><div class="bar"><i></i><span><em>${s}</em><em class="at"></em><em class="sync"></em></span></div></div>`).join('')}</div>
+`;
+  el.agentName = agent; el.titleText = title; el.logs = [];
+  el.say = (t, lvl = '') => { el.logs.push({ ts: ts(), msg: t, lvl }); termLog(agent, title, t, lvl); if (drawerTree === el) refreshDrawer(); };
+  el.querySelector('.trunk').onclick = () => openDrawer(el);
+  el.querySelector('.tree-head').onclick = () => el.classList.toggle('collapsed');
+  el.stage = i => el.querySelector(`[data-i="${i}"]`);
+  return el;
+}
+
+async function run(el, i, label = 'SYNC', fail = false, quick = false) {
+  const st = el.stage(i), fill = st.querySelector('i');
+  st.classList.remove('wait'); st.classList.add('active');
+  const steps = quick ? 8 : 18 + Math.floor(Math.random() * 18);
+  for (let p = 1; p <= steps; p++) { fill.style.width = (p / steps * 100) + '%'; await sleep(60 + Math.random() * 70); }
+  st.classList.remove('active');
+  st.classList.add(fail ? 'fail' : 'done');
+  if (!fail) st.classList.add('ping');
+  st.querySelector('.sync').textContent = fail ? 'FAIL' : label;
+  st.querySelector('.at').textContent = ts();
+}
+
+async function gate(el, i, ask, doneLabel) {
+  const st = el.stage(i);
+  st.classList.remove('wait'); st.classList.add('input'); el.classList.add('alert-y');
+  st.querySelector('.sync').textContent = 'INPUT?'; st.querySelector('i').style.width = '0';
+  el.say('WAITING FOR YOU: ' + ask + ' (click this tree to open its chat)', 'warn');
+  while (true) {
+    const d = await decide(el, ask, ['Approve', 'Request changes', 'Reject']);
+    if (d === 'Approve') break;
+    if (d === 'Request changes') { el.say('revising: ' + (el.hint || 'no note given')); await sleep(1500); el.say('revised, awaiting you again', 'warn'); continue; }
+    st.classList.remove('input'); st.classList.add('fail', 'dead'); el.classList.remove('alert-y');
+    st.querySelector('.sync').textContent = 'REJECTED'; el.say('rejected by user', 'err'); return false;
+  }
+  st.classList.remove('input'); el.classList.remove('alert-y');
+  st.querySelector('.sync').textContent = doneLabel; el.say('approved by user'); return true;
+}
+async function failThenRetry(el, i, why, onFail, onClear) {
+  await run(el, i, 'SYNC', true);
+  const st = el.stage(i); el.classList.add('alert-r'); onFail && onFail();
+  el.say('FAILED: ' + why + ' (click this tree to open its chat)', 'err');
+  while (true) {
+    const d = await decide(el, 'FAILED: ' + why, ['Retry', 'Retry with hint', 'Skip stage', 'Abort branch']);
+    if (d === 'Abort branch') { st.classList.add('dead'); el.classList.remove('alert-r'); st.querySelector('.sync').textContent = 'ABORTED'; el.say('branch aborted by user', 'err'); return false; }
+    if (d === 'Skip stage') { st.classList.remove('fail'); st.classList.add('done'); st.querySelector('i').style.width = '100%'; st.querySelector('.sync').textContent = 'SKIPPED'; el.classList.remove('alert-r'); onClear && onClear(); el.say('stage skipped by user'); return true; }
+    if (d === 'Retry with hint') el.say('retrying with hint: ' + (el.hint || '(none)'));
+    break;
+  }
+  st.classList.remove('fail'); el.classList.remove('alert-r'); onClear && onClear();
+  el.say('retrying'); st.querySelector('i').style.width = '0';
+  await run(el, i, 'SYNC', false, true); return true;
+}
+async function go(withFail) {
+  const task = taskNo++;
+  const canvas = document.getElementById('canvas');
+  const wrap = document.createElement('div'); wrap.style.cssText = 'display:flex;align-items:flex-start;margin-right:40px;';
+  canvas.appendChild(wrap);
+
+  const root = makeTree(`TASK #${task} / RUN ${String(runNo++).padStart(3, '0')}`, 'LOCAL COORDINATOR', ['INTAKE', 'DECOMPOSE', 'DELEGATE', 'AWAIT BRANCHES', 'INTEGRATE', 'MERGE GATE'], 'root');
+  wrap.appendChild(root);
+  root.say('goal received');
+  await run(root, 0); root.say('goal parsed');
+  await run(root, 1); root.say('3 subtasks created');
+  if (!await gate(root, 2, 'approve plan and delegate?', 'GO')) return;
+
+  // delegation: branches appear, one per model
+  const subs = [
+    ['Claude Code', `#${task}.1 refactor parser`, ['PLAN', 'WORKTREE', 'CODE', 'TEST'], 'sub-split'],
+    ['Antigravity', `#${task}.2 redesign API`, ['PLAN', 'WORKTREE', 'CODE', 'TEST'], 'sub-split'],
+    ['Local LLM', `#${task}.3 summarize + lint`, ['WORKTREE', 'LINT', 'SUMMARY'], 'sub-leaf'],
+  ];
+  const link = document.createElement('div'); link.className = 'link'; wrap.appendChild(link);
+  const col = document.createElement('div'); col.className = 'col'; wrap.appendChild(col);
+  const kids = subs.map(([agent, title, stages]) => {
+    const t = makeTree(title, agent.toUpperCase(), stages);
+    const b = document.createElement('div'); b.className = 'branch'; b.appendChild(t);
+    col.appendChild(b); return t;
+  });
+  const claude = kids[0];
+
+  await run(root, 2); root.say('branches routed to 3 models');
+  root.stage(3).classList.remove('wait');
+
+  // children run in parallel; the Claude branch itself splits into a nested sub-branch at CODE
+  const nested = (async () => {
+    await run(claude, 0, 'SYNC', false, true); await run(claude, 1, 'SYNC', false, true);
+    claude.stage(2).classList.remove('wait'); claude.stage(2).classList.add('active');
+    const b = document.createElement('div'); b.className = 'branch'; b.style.marginTop = '0';
+    const l2 = document.createElement('div'); l2.className = 'link'; b.appendChild(l2);
+    const sub = makeTree(`#${task}.1.1 write tests`, 'LOCAL LLM', ['WORKTREE', 'CODE', 'TEST']);
+    b.appendChild(sub); claude.closest('.branch').appendChild(b);
+    claude.say('delegated tests to local model');
+    for (let i = 0; i < 3; i++) await run(sub, i, 'SYNC', false, true);
+    claude.stage(2).classList.remove('active'); claude.stage(2).classList.add('done', 'ping'); claude.stage(2).querySelector('i').style.width = '100%'; claude.stage(2).querySelector('.sync').textContent = 'SYNC';
+    claude.say('nested branch merged');
+    await run(claude, 3);
+  })();
+  const blockRoot = () => { const s = root.stage(3); s.classList.add('fail'); s.querySelector('.sync').textContent = 'BLOCKED'; root.classList.add('alert-r'); };
+  const clearRoot = () => { const s = root.stage(3); s.classList.remove('fail'); s.querySelector('.sync').textContent = ''; root.classList.remove('alert-r'); };
+  let aborted = false;
+  const others = kids.slice(1).map(async (t, k) => { const n = t.querySelectorAll('.stage').length;
+    for (let i = 0; i < n; i++) { if (withFail && k === 0 && i === 3) { if (!await failThenRetry(t, i, 'tests failed: 3 errors in api_test.py', blockRoot, clearRoot)) { aborted = true; return; } } else await run(t, i); } });
+  await Promise.all([nested, ...others]);
+  if (aborted) { root.say('a branch was aborted, task halted', 'err'); return; }
+
+  root.say('all branches synced');
+  await run(root, 3, 'SYNC', false, true);
+  await run(root, 4); root.say('branches integrated, tests green');
+  if (!await gate(root, 5, 'approve merge agent/* into main?', 'MERGED')) return; root.stage(5).classList.add('done');
+}
+document.getElementById('go').onclick = () => go(false);
+document.getElementById('gof').onclick = () => go(true);
+go(true);
+</script>
+</body>
+</html>
