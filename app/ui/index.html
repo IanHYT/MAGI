@@ -1752,6 +1752,7 @@
       <button id="btn-procs">Procs</button>
       <button id="btn-magi-md">MAGI.md</button>
       <button id="btn-graph">Index Graph</button>
+      <button id="btn-run-preview" title="Open index.html in browser or run repo's Python/Pygame entrypoint">Run / Preview</button>
       <button id="btn-settings">Settings</button>
     </div>
     <div class="tb-task-wrap">
@@ -3098,6 +3099,19 @@ $('d-log').addEventListener('click', async (e) => {
       renderMagi();
     }
     if (drawerTarget && drawerTarget.kind === 'settings') refreshDrawer();
+  }
+});
+
+$('btn-run-preview').addEventListener('click', async () => {
+  if (!window.MAGI_BRIDGE.isTauri) {
+    termLog('PREVIEW', 'DEMO', 'Run / Preview requires the desktop app', 'warn');
+    return;
+  }
+  try {
+    const res = await window.MAGI_BRIDGE.invoke('run_repo_preview');
+    termLog('PREVIEW', (res.mode || 'RUN').toUpperCase(), res.target || 'launched', 'ok');
+  } catch (err) {
+    termLog('PREVIEW', 'ERR', String(err), 'err');
   }
 });
 

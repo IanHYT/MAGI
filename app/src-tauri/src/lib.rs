@@ -1493,6 +1493,101 @@ fn set_auto_codegraph(
 }
 
 #[tauri::command]
+fn run_repo_preview(app: AppHandle, state: State<'_, AppState>) -> Result<Value, String> {
+    let (repo, _db, _store) = state.ctx_clone()?;
+    let index_html = repo.join("index.html");
+    if index_html.is_file() {
+        let target = index_html.to_string_lossy().to_string();
+        #[cfg(windows)]
+        {
+            std::process::Command::new("cmd")
+                .args(["/C", "start", "", &target])
+                .spawn()
+                .map_err(|e| format!("failed to open browser: {e}"))?;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            std::process::Command::new("open")
+                .arg(&target)
+                .spawn()
+                .map_err(|e| format!("failed to open browser: {e}"))?;
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            std::process::Command::new("xdg-open")
+                .arg(&target)
+                .spawn()
+                .map_err(|e| format!("failed to open browser: {e}"))?;
+        }
+        let _ = app.emit(
+            "magi://log",
+            json!({
+                "level": "info",
+                "lvl": "ok",
+                "agent": "PREVIEW",
+                "title": "BROWSER",
+                "msg": format!("opened {target}"),
+            }),
+        );
+        return Ok(json!({ "ok": true, "mode": "browser", "target": target }));
+    }
+
+    let preferred = ["main.py", "snake.py", "app.py"];
+    let mut py_entry: Option<PathBuf> = preferred
+        .iter()
+        .map(|name| repo.join(name))
+        .find(|p| p.is_file());
+    if py_entry.is_none() {
+        if let Ok(entries) = std::fs::read_dir(&repo) {
+            let mut candidates: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("py"))
+                .collect();
+            candidates.sort();
+            py_entry = candidates.into_iter().next();
+        }
+    }
+
+    if let Some(script) = py_entry {
+        let venv_py = if cfg!(windows) {
+            repo.join(".venv").join("Scripts").join("python.exe")
+        } else {
+            repo.join(".venv").join("bin").join("python")
+        };
+        let interpreter = if venv_py.is_file() {
+            venv_py.to_string_lossy().to_string()
+        } else if cfg!(windows) {
+            "py".to_string()
+        } else {
+            "python3".to_string()
+        };
+        let target = script.to_string_lossy().to_string();
+        std::process::Command::new(&interpreter)
+            .arg(&script)
+            .current_dir(&repo)
+            .spawn()
+            .map_err(|e| format!("failed to launch {interpreter} {}: {e}", script.display()))?;
+        let _ = app.emit(
+            "magi://log",
+            json!({
+                "level": "info",
+                "lvl": "ok",
+                "agent": "PREVIEW",
+                "title": "PYTHON",
+                "msg": format!("launched {interpreter} {target}"),
+            }),
+        );
+        return Ok(json!({ "ok": true, "mode": "python", "target": target }));
+    }
+
+    Err(format!(
+        "No index.html or .py entrypoint found in {}",
+        repo.display()
+    ))
+}
+
+#[tauri::command]
 async fn index_codegraph(app: AppHandle, state: State<'_, AppState>) -> Result<Value, String> {
     let (repo, _db, store) = state.ctx_clone()?;
     let action: &'static str = if repo.join(".codegraph").exists() {
@@ -2065,6 +2160,7 @@ pub fn run() {
             save_magi_md,
             set_auto_codegraph,
             index_codegraph,
+            run_repo_preview,
             local_chat,
             escalate_haiku,
             plan_goal,
