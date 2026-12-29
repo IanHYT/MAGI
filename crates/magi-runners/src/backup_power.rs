@@ -91,6 +91,9 @@ pub struct Subtask {
     pub strength: String,
 }
 
+/// Context window requested from Ollama (its default on an 8 GB GPU is 4096).
+const OLLAMA_NUM_CTX: u32 = 16384;
+
 pub fn default_providers() -> Vec<Provider> {
     let ollama_model = std::env::var("OLLAMA_MODEL")
         .ok()
@@ -165,7 +168,10 @@ fn strip_think_tags(text: &str) -> String {
         .case_insensitive(true)
         .build()
         .expect("valid unclosed think regex");
-    open_re.replace_all(&without_closed, "").trim().to_string()
+    let text = open_re.replace_all(&without_closed, "");
+    // Ollama's native API can return the reasoning with only the closing tag.
+    let text = text.rsplit("</think>").next().unwrap_or(&text);
+    text.trim().to_string()
 }
 
 pub fn ensure_test_suite_subtask(goal: &str, subtasks: &mut Vec<Subtask>) {
@@ -392,10 +398,16 @@ impl BackupPowerRouter {
                 }
             }
 
-            let url = format!(
-                "{}/chat/completions",
-                provider.base_url.trim_end_matches('/')
-            );
+            // Ollama's OpenAI endpoint cannot set the context size and silently cuts long prompts
+            // to its small default, so local requests use the native API instead.
+            let base = provider.base_url.trim_end_matches('/');
+            let native = base
+                .strip_suffix("/v1")
+                .filter(|_| provider.name == "ollama");
+            let url = match native {
+                Some(root) => format!("{root}/api/chat"),
+                None => format!("{base}/chat/completions"),
+            };
             let mut req_messages = full_messages.clone();
             if think == Some(false) && provider.name == "ollama" {
                 if let Some(last) = req_messages.iter_mut().rev().find(|m| m.role == "user") {
@@ -413,6 +425,12 @@ impl BackupPowerRouter {
                 if provider.name == "ollama" {
                     body["think"] = serde_json::json!(t);
                 }
+            }
+
+            if native.is_some() {
+                body["stream"] = serde_json::json!(false);
+                body["options"] =
+                    serde_json::json!({ "num_ctx": OLLAMA_NUM_CTX, "num_predict": max_tokens });
             }
 
             let resp_res = self
@@ -467,9 +485,8 @@ impl BackupPowerRouter {
                     } else {
                         let payload: Value = resp.json().await?;
                         let msg_obj = payload
-                            .get("choices")
-                            .and_then(|c| c.get(0))
-                            .and_then(|c| c.get("message"));
+                            .get("message")
+                            .or_else(|| payload.pointer("/choices/0/message"));
                         let raw = msg_obj
                             .and_then(|m| m.get("content"))
                             .and_then(|c| c.as_str())
@@ -480,14 +497,19 @@ impl BackupPowerRouter {
                         let mut text = if stripped.is_empty() { raw } else { stripped };
                         if text.is_empty() {
                             text = msg_obj
-                                .and_then(|m| m.get("reasoning").or_else(|| m.get("reasoning_content")))
+                                .and_then(|m| {
+                                    ["reasoning", "reasoning_content", "thinking"]
+                                        .iter()
+                                        .find_map(|k| m.get(*k))
+                                })
                                 .and_then(|c| c.as_str())
                                 .unwrap_or("")
                                 .trim()
                                 .to_string();
                         }
                         let truncated = payload
-                            .pointer("/choices/0/finish_reason")
+                            .get("done_reason")
+                            .or_else(|| payload.pointer("/choices/0/finish_reason"))
                             .and_then(|v| v.as_str())
                             == Some("length");
                         return Ok((provider.name, text, truncated));
@@ -713,6 +735,11 @@ mod tests {
                 strength: "medium".into(),
             }
         );
+    }
+
+    #[test]
+    fn strips_reasoning_that_only_has_a_closing_tag() {
+        assert_eq!(strip_think_tags("hmm, the word is x\n</think>\n\nx"), "x");
     }
 
     #[test]

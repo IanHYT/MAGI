@@ -29,6 +29,12 @@ pub const DEFAULT_ALLOWED: &[&str] = &[
     "Bash(py:*)",
     "Bash(pytest:*)",
     "mcp__harness",
+    "Bash(codegraph explore:*)",
+    "Bash(codegraph node:*)",
+    "Bash(codegraph query:*)",
+    "Bash(codegraph callers:*)",
+    "Bash(codegraph callees:*)",
+    "Bash(codegraph impact:*)",
 ];
 
 #[derive(Debug, Clone)]

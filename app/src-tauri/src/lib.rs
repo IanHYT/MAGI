@@ -590,6 +590,7 @@ fn state_snapshot(
         "ollama_model": ollama_model,
         "codegraph_indexed": repo.join(".codegraph").exists(),
         "auto_codegraph": auto_codegraph_enabled(store),
+        "token_savers": store.get_meta("token_savers").ok().flatten().as_deref() != Some("false"),
         "tasks": tasks,
         "branches": branches,
         "backup_providers": backup_providers,
@@ -1536,6 +1537,57 @@ fn save_magi_md(app: AppHandle, state: State<'_, AppState>, content: String) -> 
 }
 
 #[tauri::command]
+fn set_token_savers(app: AppHandle, state: State<'_, AppState>, enabled: bool) -> Result<Value, String> {
+    let (repo, _db, store) = state.ctx_clone()?;
+    store
+        .set_meta("token_savers", if enabled { "true" } else { "false" })
+        .map_err(|e| e.to_string())?;
+    emit_state(&app, &repo, &store, &state.usage);
+    Ok(json!({ "ok": true, "token_savers": enabled }))
+}
+
+/// Read-only CodeGraph lookups for the Graph tab: `search`, `callers` or `callees` of a symbol.
+#[tauri::command]
+async fn graph_lookup(
+    state: State<'_, AppState>,
+    mode: String,
+    symbol: String,
+    file: Option<String>,
+) -> Result<Value, String> {
+    let (repo, _db, _store) = state.ctx_clone()?;
+    if !repo.join(".codegraph").exists() {
+        return Err("This repo has no CodeGraph index yet. Press Index Graph on the Harness tab.".into());
+    }
+    let sub = match mode.as_str() {
+        "search" => "query",
+        "callers" => "callers",
+        "callees" => "callees",
+        other => return Err(format!("unknown graph lookup: {other}")),
+    };
+    let mut cmd = tokio::process::Command::new(if cfg!(windows) { "codegraph.cmd" } else { "codegraph" });
+    cmd.args([sub, "--json", "-l", "14"]);
+    if let Some(file) = file.filter(|f| !f.is_empty() && sub != "query") {
+        cmd.arg("-f").arg(file);
+    }
+    cmd.arg("--")
+        .arg(&symbol)
+        .current_dir(&repo)
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
+    let out = tokio::time::timeout(Duration::from_secs(20), cmd.output())
+        .await
+        .map_err(|_| "CodeGraph took too long".to_string())?
+        .map_err(|e| format!("failed to run codegraph: {e}"))?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    serde_json::from_str(text.trim()).map_err(|_| {
+        let msg = format!("{}{}", text, String::from_utf8_lossy(&out.stderr));
+        msg.trim().chars().take(300).collect()
+    })
+}
+
+#[tauri::command]
 fn set_auto_codegraph(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -2182,16 +2234,16 @@ async fn pick_chat_file() -> Result<Value, String> {
 
 #[tauri::command]
 async fn open_popout_window(app: AppHandle, view: String) -> Result<Value, String> {
-    let target_view = if view.trim().eq_ignore_ascii_case("chat") {
-        "chat"
-    } else {
-        "harness"
+    let target_view = match view.trim().to_ascii_lowercase().as_str() {
+        "chat" => "chat",
+        "graph" => "graph",
+        _ => "harness",
     };
     let label = format!("magi-popout-{target_view}-{}", now_epoch_s());
-    let title = if target_view == "chat" {
-        "MAGI // Quick Chat"
-    } else {
-        "MAGI // Harness"
+    let title = match target_view {
+        "chat" => "MAGI // Quick Chat",
+        "graph" => "MAGI // Code Graph",
+        _ => "MAGI // Harness",
     };
     let url = tauri::WebviewUrl::App(format!("index.html?view={target_view}").into());
     tauri::WebviewWindowBuilder::new(&app, &label, url)
@@ -2667,6 +2719,8 @@ pub fn run() {
             read_magi_md,
             save_magi_md,
             set_auto_codegraph,
+            set_token_savers,
+            graph_lookup,
             set_coordinator_mode,
             index_codegraph,
             run_repo_preview,

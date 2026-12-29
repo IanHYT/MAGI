@@ -130,6 +130,32 @@ impl WorktreeManager {
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     }
 
+    /// Tool state (CodeGraph index, MCP configs) must never reach an agent's commit.
+    /// `info/exclude` is local to this clone and shared by all its worktrees.
+    async fn exclude_tool_dirs(&self) -> Result<(), GitError> {
+        let common = self.git(&["rev-parse", "--git-common-dir"], None, true).await?;
+        let file = self.repo.join(common.trim()).join("info").join("exclude");
+        let mut text = tokio::fs::read_to_string(&file).await.unwrap_or_default();
+        let mut changed = false;
+        for dir in [".codegraph/", ".harness/", ".agents/"] {
+            if !text.lines().any(|l| l.trim() == dir) {
+                if !text.is_empty() && !text.ends_with('\n') {
+                    text.push('\n');
+                }
+                text.push_str(dir);
+                text.push('\n');
+                changed = true;
+            }
+        }
+        if changed {
+            if let Some(parent) = file.parent() {
+                tokio::fs::create_dir_all(parent).await?;
+            }
+            tokio::fs::write(&file, text).await?;
+        }
+        Ok(())
+    }
+
     pub fn name(agent: &str, task_id: i64) -> (String, String) {
         (
             format!("{agent}-{task_id}"),
@@ -149,6 +175,7 @@ impl WorktreeManager {
             return Err(GitError::AlreadyExists(path));
         }
         tokio::fs::create_dir_all(&self.root).await?;
+        self.exclude_tool_dirs().await?;
         let path_str = path.to_string_lossy().into_owned();
         self.git(&["worktree", "add", &path_str, "-b", &branch, base], None, true)
             .await?;

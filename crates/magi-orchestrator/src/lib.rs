@@ -94,6 +94,11 @@ impl Orchestrator {
         })
     }
 
+    /// Settings are on unless explicitly switched off.
+    fn setting_on(&self, key: &str) -> Result<bool, OrchestratorError> {
+        Ok(self.store.get_meta(key)?.as_deref() != Some("false"))
+    }
+
     pub fn store(&self) -> &Store {
         &self.store
     }
@@ -214,6 +219,15 @@ impl Orchestrator {
             &wt.branch,
             max_turns,
         );
+        if self.setting_on("auto_codegraph")? {
+            match index_worktree(&wt.path).await {
+                Ok(()) => prompt.push_str(CODEGRAPH_RULE),
+                Err(e) => (self.say)("warn", &format!("codegraph unavailable for this task: {e}")),
+            }
+        }
+        if self.setting_on("token_savers")? {
+            prompt.push_str(TOKEN_SAVER_RULES);
+        }
         // Overrides typed at plan approval (or before launch) go straight into the first prompt.
         let notes = self.store.take_user_notes(agent, task_id)?;
         if !notes.is_empty() {
@@ -536,6 +550,41 @@ fn build_task_prompt(
          - When finished: `git add -A && git commit -m \"<message>\"`, then call mark_done with branch_name=\"{branch}\" and a short summary.\n\
          - If you get an error saying a cap was reached, stop immediately and wait for the user.\n"
     )
+}
+
+const CODEGRAPH_RULE: &str = "- This worktree has a CodeGraph index. To find or understand code, run \
+`codegraph explore \"<symbol names or question>\"` BEFORE grep or reading files; it returns the source and callers. \
+Run `codegraph impact <symbol>` before changing something other code uses.\n";
+
+/// Short forms of the ponytail (less code) and caveman (less prose) ideas.
+const TOKEN_SAVER_RULES: &str = "- Write the least code that solves the task: reuse what exists, prefer the standard library \
+and installed dependencies, no speculative abstractions, options or extra files. Never cut input validation, \
+data-loss protection or security.\n\
+- Keep messages, updates and summaries terse: no preamble or recap. Code, commands, paths and errors stay exact. \
+Commit messages stay normal.\n";
+
+/// Builds (or refreshes) the CodeGraph index inside a task worktree.
+async fn index_worktree(path: &Path) -> Result<(), String> {
+    let exe = if cfg!(windows) { "codegraph.cmd" } else { "codegraph" };
+    let mut cmd = Command::new(exe);
+    if path.join(".codegraph").exists() {
+        cmd.arg("sync");
+    } else {
+        cmd.args(["init", "-y"]);
+    }
+    cmd.current_dir(path)
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    let out = tokio::time::timeout(Duration::from_secs(120), cmd.output())
+        .await
+        .map_err(|_| "indexing took over 120s".to_string())?
+        .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(())
 }
 
 fn extract_created_task(val: &Value) -> Result<Task, OrchestratorError> {

@@ -1758,6 +1758,47 @@
     display: grid;
   }
 
+  #graph-view {
+    display: none;
+    grid-template-columns: 260px 1fr;
+    gap: 12px;
+    height: calc(100vh - 76px);
+    min-height: 460px;
+  }
+  body.view-graph { padding-bottom: 12px; }
+  body.view-graph #harness-view { display: none; }
+  body.view-graph #graph-view { display: grid; }
+  #cg-side, #cg-main {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    border: 2px solid var(--amber);
+    background: #060300;
+    padding: 8px;
+  }
+  .cg-title { font-size: 11px; letter-spacing: 2px; margin-bottom: 6px; }
+  #cg-in {
+    background: #000;
+    border: 1px solid var(--amber);
+    color: var(--amber);
+    font: inherit;
+    padding: 5px 7px;
+  }
+  #cg-results { overflow: auto; margin-top: 6px; }
+  #cg-results button { display: block; width: 100%; text-align: left; margin-bottom: 4px; font-size: 11px; }
+  #cg-results small { display: block; opacity: .65; word-break: break-all; }
+  #cg-status { font-size: 11px; margin-bottom: 6px; }
+  #cg-main { overflow: auto; }
+  #cg-svg { width: 100%; flex: none; }
+  #cg-svg polygon { fill: #000; stroke: var(--amber); stroke-width: 2; }
+  #cg-svg line { stroke: var(--amber); stroke-width: 1; opacity: .45; }
+  #cg-svg g.cg-node { cursor: pointer; }
+  #cg-svg g.cg-node:hover polygon { fill: var(--amber-panel); }
+  #cg-svg g.cg-center polygon { fill: var(--amber); }
+  #cg-svg g.cg-center text { fill: #000; font-weight: bold; }
+  #cg-svg text { fill: var(--amber); font-size: 11px; text-anchor: middle; }
+  #cg-svg text.cg-file { font-size: 9px; opacity: .7; }
+
   #qc-sidebar {
     display: flex;
     flex-direction: column;
@@ -2127,6 +2168,7 @@
     <div class="tab-group">
       <button id="tab-harness" class="tab-active">Harness</button>
       <button id="tab-chat">Chat</button>
+      <button id="tab-graph">Graph</button>
     </div>
     <button id="btn-popout" title="Open current view in a separate window for multi-monitor setups">Pop Out ↗</button>
   </nav>
@@ -2272,6 +2314,18 @@
   </footer>
 
   </div><!-- /#harness-view -->
+
+  <section id="graph-view">
+    <div id="cg-side">
+      <div class="cg-title">CODE GRAPH // SEARCH</div>
+      <input id="cg-in" type="text" placeholder="symbol name, then Enter" spellcheck="false" autocomplete="off">
+      <div id="cg-results"></div>
+    </div>
+    <div id="cg-main">
+      <div id="cg-status">Search for a function, struct or method.</div>
+      <svg id="cg-svg" xmlns="http://www.w3.org/2000/svg"></svg>
+    </div>
+  </section>
 
   <section id="chat-view">
     <aside id="qc-sidebar">
@@ -2538,6 +2592,13 @@ function refreshDrawer() {
         <div class="setting-row">
           <button data-set-autograph="true" class="${autoCodegraph ? 'active-demo' : ''}">On</button>
           <button data-set-autograph="false" class="${!autoCodegraph ? 'active-demo' : ''}">Off</button>
+        </div>
+      </div>
+      <div class="setting-group">
+        <div class="setting-label">TOKEN SAVERS (PONYTAIL + CAVEMAN AGENT RULES)</div>
+        <div class="setting-row">
+          <button data-set-savers="true" class="${tokenSavers ? 'active-demo' : ''}">On</button>
+          <button data-set-savers="false" class="${!tokenSavers ? 'active-demo' : ''}">Off</button>
         </div>
       </div>
       <div class="setting-group">
@@ -2945,6 +3006,7 @@ let activeBalthasarTree = null;
 
 let LAST_DIAG = null;
 let autoCodegraph = true;
+let tokenSavers = true;
 
 let claudeResetTargetMs = null;
 
@@ -3682,6 +3744,19 @@ $('d-log').addEventListener('click', async (e) => {
   const cm = e.target.dataset.setCoord;
   if (cm === 'local' || cm === 'claude') {
     await applyCoordinatorMode(cm);
+    return;
+  }
+  const ts = e.target.dataset.setSavers;
+  if (ts === 'true' || ts === 'false') {
+    tokenSavers = ts === 'true';
+    if (window.MAGI_BRIDGE.isTauri) {
+      try {
+        await window.MAGI_BRIDGE.invoke('set_token_savers', { enabled: tokenSavers });
+      } catch (err) {
+        termLog('MAGI', 'ERR', 'set_token_savers failed: ' + err, 'err');
+      }
+    }
+    if (drawerTarget && drawerTarget.kind === 'settings') refreshDrawer();
     return;
   }
   const ag = e.target.dataset.setAutograph;
@@ -4453,6 +4528,10 @@ function applyLiveState(state) {
     autoCodegraph = state.auto_codegraph;
     if (drawerTarget && drawerTarget.kind === 'settings') refreshDrawer();
   }
+  if (typeof state.token_savers === 'boolean' && state.token_savers !== tokenSavers) {
+    tokenSavers = state.token_savers;
+    if (drawerTarget && drawerTarget.kind === 'settings') refreshDrawer();
+  }
   if (typeof state.codegraph_indexed === 'boolean') {
     const gb = $('btn-graph');
     if (gb && !gb.disabled) {
@@ -4559,8 +4638,10 @@ let qcActiveId = null;
 let qcBusy = false;
 
 function setActiveView(view) {
-  activeView = view === 'chat' ? 'chat' : 'harness';
+  activeView = view === 'chat' || view === 'graph' ? view : 'harness';
   document.body.classList.toggle('view-chat', activeView === 'chat');
+  document.body.classList.toggle('view-graph', activeView === 'graph');
+  if ($('tab-graph')) $('tab-graph').classList.toggle('tab-active', activeView === 'graph');
   const th = $('tab-harness');
   const tc = $('tab-chat');
   if (th) th.classList.toggle('tab-active', activeView === 'harness');
@@ -4846,7 +4927,95 @@ tickReiGif();
 
 loadQuickChats();
 const initViewParam = new URLSearchParams(location.search).get('view');
-setActiveView(initViewParam === 'chat' ? 'chat' : 'harness');
+setActiveView(initViewParam);
+
+// ==================== CODE GRAPH VIEW ====================
+function cgSvg(tag, attrs, parent) {
+  const el = document.createElementNS('http://www.w3.org/2000/svg', tag);
+  for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
+  if (parent) parent.appendChild(el);
+  return el;
+}
+
+function cgClip(text, max) {
+  return text.length > max ? text.slice(0, max - 1) + '…' : text;
+}
+
+function cgHex(svg, x, y, node, cls) {
+  const g = cgSvg('g', { class: 'cg-node ' + cls }, svg);
+  const w = 95, h = 26;
+  cgSvg('polygon', { points: `${x - w},${y} ${x - w + 18},${y - h} ${x + w - 18},${y - h} ${x + w},${y} ${x + w - 18},${y + h} ${x - w + 18},${y + h}` }, g);
+  cgSvg('text', { x, y: y - 2 }, g).textContent = cgClip(node.name, 24);
+  const file = String(node.filePath || '').split('/').pop();
+  cgSvg('text', { x, y: y + 12, class: 'cg-file' }, g).textContent = cgClip(`${file}:${node.startLine}`, 30);
+  cgSvg('title', {}, g).textContent = `${node.kind} ${node.name}\n${node.filePath}:${node.startLine}`;
+  g.addEventListener('click', () => cgFocus(node));
+}
+
+let cgSeq = 0;
+async function cgFocus(node) {
+  const seq = ++cgSeq;
+  const status = $('cg-status');
+  status.textContent = `Loading ${node.name}…`;
+  try {
+    const lookup = mode => window.MAGI_BRIDGE.invoke('graph_lookup', { mode, symbol: node.name, file: node.filePath });
+    const [up, down] = await Promise.all([lookup('callers'), lookup('callees')]);
+    if (seq !== cgSeq) return;
+    const callers = (up && up.callers) || [];
+    const callees = (down && down.callees) || [];
+    const svg = $('cg-svg');
+    svg.replaceChildren();
+    const width = Math.max(svg.clientWidth, 640);
+    const rows = Math.max(callers.length, callees.length, 1);
+    const height = rows * 62 + 20;
+    svg.setAttribute('viewBox', `0 0 ${width} ${height}`);
+    svg.style.height = height + 'px';
+    const mid = width / 2;
+    const cy = height / 2;
+    const column = (list, x, edge) => list.forEach((n, i) => {
+      const y = height / 2 + (i - (list.length - 1) / 2) * 62;
+      cgSvg('line', { x1: x, y1: y, x2: mid + edge, y2: cy }, svg);
+      cgHex(svg, x, y, n, '');
+    });
+    column(callers, 105, -95);
+    column(callees, width - 105, 95);
+    cgHex(svg, mid, cy, node, 'cg-center');
+    status.textContent = `${node.name}: ${callers.length} caller(s) on the left, ${callees.length} callee(s) on the right. Click a hex to move there.`;
+  } catch (err) {
+    if (seq === cgSeq) status.textContent = String(err);
+  }
+}
+
+async function cgSearch() {
+  const q = $('cg-in').value.trim();
+  if (!q) return;
+  const list = $('cg-results');
+  list.replaceChildren();
+  if (!window.MAGI_BRIDGE.isTauri) {
+    $('cg-status').textContent = 'The code graph needs the desktop app.';
+    return;
+  }
+  $('cg-status').textContent = 'Searching…';
+  try {
+    const found = await window.MAGI_BRIDGE.invoke('graph_lookup', { mode: 'search', symbol: q, file: null });
+    const nodes = (found || []).map(r => r.node).filter(Boolean);
+    for (const n of nodes) {
+      const b = document.createElement('button');
+      b.textContent = `${n.qualifiedName || n.name} (${n.kind})`;
+      const where = document.createElement('small');
+      where.textContent = `${n.filePath}:${n.startLine}`;
+      b.appendChild(where);
+      b.addEventListener('click', () => cgFocus(n));
+      list.appendChild(b);
+    }
+    $('cg-status').textContent = nodes.length ? 'Pick a result.' : 'No symbol matches.';
+  } catch (err) {
+    $('cg-status').textContent = String(err);
+  }
+}
+
+$('tab-graph').addEventListener('click', () => setActiveView('graph'));
+$('cg-in').addEventListener('keydown', e => { if (e.key === 'Enter') cgSearch(); });
 
 setTheme(currentTheme);
 renderRecentRepos();

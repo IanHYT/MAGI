@@ -9,7 +9,8 @@ use serde_json::Value;
 use crate::base::{find_in_path, parse_json_line, stream_process, OnEvent, RunResult, Runner, RunnerError};
 
 /// Headless `agy -p` cannot prompt, so it auto-denies every MCP call. Allow only our own server.
-const AGY_SESSION_SETTINGS: &str = r#"{"permissions":{"allow":["mcp(harness/*)"]}}"#;
+/// The CodeGraph entries are its read-only queries.
+const AGY_SESSION_SETTINGS: &str = r#"{"permissions":{"allow":["mcp(harness/*)","command(codegraph explore)","command(codegraph node)","command(codegraph query)","command(codegraph callers)","command(codegraph callees)","command(codegraph impact)"]}}"#;
 
 /// Gemini-only model selection for Antigravity by task strength.
 pub fn gemini_model_for_strength(strength: &str) -> &'static str {
