@@ -1218,16 +1218,16 @@
   .stage.ping .bar { animation: none; }
   @keyframes ping { 50% { background: #fff; } }
 
-  /* Live tasks: one tree per goal, one hex row per task. */
-  #canvas { flex-wrap: wrap; gap: 18px; align-content: flex-start; }
-  .run-wrap.goal { flex-direction: column; align-items: stretch; flex: 0 1 560px; min-width: 340px; margin-right: 0; }
+  /* Live tasks: goals side by side, subtasks branching right, one hex row per task. */
+  .run-wrap.goal, .hex-node { display: flex; align-items: flex-start; }
+  .run-wrap.goal > .tree.hex, .hex-node > .tree.hex { width: 300px; flex: 0 0 300px; }
   body .tree.hex { --hc: var(--amber); width: auto; border: 0; padding: 0; background: transparent; overflow: visible; animation: none; }
   body .tree.hex.s-done { --hc: var(--mint); }
   body .tree.hex.s-needs_input, body .tree.hex.alert-y { --hc: var(--yellow); }
   body .tree.hex.s-blocked, body .tree.hex.s-cancelled, body .tree.hex.alert-r, body .tree.hex.kill-armed { --hc: var(--red); }
   .hex-shell, .hex-row { clip-path: polygon(14px 0, calc(100% - 14px) 0, 100% 50%, calc(100% - 14px) 100%, 14px 100%, 0 50%); }
   .hex-shell { background: var(--hc); padding: 2px; }
-  .tree.hex .hex-row.trunk { display: flex; align-items: center; gap: 10px; padding: 7px 22px; background: #000; }
+  .tree.hex .hex-row.trunk { min-height: 42px; display: flex; align-items: center; gap: 10px; padding: 7px 22px; background: #000; }
   .tree.hex .hex-row.trunk::before { display: none; }
   .tree.hex.root > .hex-shell > .hex-row { background: var(--amber-panel); }
   .hex-main { flex: 1; min-width: 0; }
@@ -1239,9 +1239,15 @@
   .tree.hex .tree-elapsed:empty { display: none; }
   .hex-state { color: var(--hc); font-size: 10px; font-weight: bold; letter-spacing: .1em; }
   .hex-fold { font-size: 10px; padding: 2px 6px; }
-  .hex-kids { margin-left: 22px; padding-left: 20px; border-left: 2px solid var(--amber); }
-  .hex-kids .hex-node, .hex-kids > .tree { position: relative; margin-top: 8px; }
-  .hex-kids .tree.hex::before { content: ''; position: absolute; left: -20px; top: 50%; width: 20px; border-top: 2px solid var(--amber); }
+  .hex-kids { position: relative; display: flex; flex-direction: column; gap: 10px; margin-left: 42px; }
+  .hex-kids::before, .hex-kids > .hex-node::before { content: ''; position: absolute; top: 22px; width: 21px; border-top: 2px solid var(--amber); }
+  .hex-kids::before { left: -42px; }
+  .hex-kids > .hex-node { position: relative; }
+  .hex-kids > .hex-node::before { left: -21px; }
+  .hex-kids > .hex-node::after { content: ''; position: absolute; left: -21px; top: -10px; bottom: 0; border-left: 2px solid var(--amber); }
+  .hex-kids > .hex-node:first-child::after { top: 22px; }
+  .hex-kids > .hex-node:last-child::after { bottom: auto; height: 34px; }
+  .hex-kids > .hex-node:only-child::after { display: none; }
   .run-wrap.folded > .hex-kids, .hex-node.folded > .hex-kids { display: none; }
   .tree.hex.kill-armed .hex-row.trunk { opacity: .5; }
 
