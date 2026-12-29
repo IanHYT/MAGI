@@ -486,6 +486,18 @@
     background: var(--amber);
     align-self: center;
     margin: -10%;
+    transition: background .2s, box-shadow .2s, opacity .2s;
+  }
+  @keyframes linkPulse {
+    0%, 100% { background: #25f2b4; box-shadow: 0 0 10px rgba(37, 242, 180, 0.9); opacity: 1; }
+    50% { background: #ff8d00; box-shadow: 0 0 2px rgba(255, 141, 0, 0.3); opacity: 0.45; }
+  }
+  .connection.magi-link-active {
+    animation: linkPulse .75s infinite ease-in-out;
+  }
+  body.theme-normal .connection.magi-link-active {
+    animation: softPulse 1.4s infinite ease-in-out;
+    background: #25f2b4;
   }
   .connection.casper-balthasar { grid-area: casper-balthasar-connection; transform: rotate(-54deg); }
   .connection.casper-melchior { grid-area: casper-melchior-connection; }
@@ -2722,6 +2734,56 @@ function appendBalthasarMsg(cls, label, text) {
 
 const B_DEFAULT_PLACEHOLDER = 'Describe what you want to build or ask BALTHASAR-1... (Enter to chat, Shift+Enter for newline)';
 
+function setMagiLinks(bMel, bCas, mCas) {
+  const lBM = document.querySelector('.connection.balthasar-melchior');
+  const lCB = document.querySelector('.connection.casper-balthasar');
+  const lCM = document.querySelector('.connection.casper-melchior');
+  if (lBM) lBM.classList.toggle('magi-link-active', Boolean(bMel));
+  if (lCB) lCB.classList.toggle('magi-link-active', Boolean(bCas));
+  if (lCM) lCM.classList.toggle('magi-link-active', Boolean(mCas));
+}
+
+function voteForAgentTasks(tasks, agent) {
+  const mine = tasks.filter(t => (t.owner_agent || '').toLowerCase() === agent);
+  if (mine.length === 0) return ['info', 'standby'];
+  if (mine.some(t => t.status === 'blocked' || t.status === 'cancelled')) {
+    const t = mine.find(t => t.status === 'blocked' || t.status === 'cancelled');
+    return ['no', `#${t.id} ${t.status}`];
+  }
+  if (mine.some(t => t.status === 'needs_input')) {
+    const t = mine.find(t => t.status === 'needs_input');
+    return ['conditional', `#${t.id} waiting for you`];
+  }
+  if (mine.some(t => t.status === 'in_progress')) {
+    const t = mine.find(t => t.status === 'in_progress');
+    return ['info', `#${t.id} running`];
+  }
+  if (mine.every(t => t.status === 'done')) {
+    return ['yes', `${mine.length}/${mine.length} done`];
+  }
+  return ['info', `${mine.filter(t => t.status === 'done').length}/${mine.length} done`];
+}
+
+function syncMagiFromLiveTasks() {
+  if (!window.MAGI_BRIDGE.isTauri) return;
+  const tasks = Array.isArray(LIVE_TASKS) ? LIVE_TASKS : [];
+  const claudeActive = tasks.some(t => (t.owner_agent || '').toLowerCase() === 'claude' && (t.status === 'in_progress' || t.status === 'needs_input'));
+  const agyActive = tasks.some(t => (t.owner_agent || '').toLowerCase() === 'antigravity' && (t.status === 'in_progress' || t.status === 'needs_input'));
+
+  const bVote = balthasarBusy
+    ? ['info', 'decomposing / routing…']
+    : tasks.length > 0
+      ? ['yes', `${tasks.length} task${tasks.length === 1 ? '' : 's'} tracked`]
+      : ['info', 'ready for goal'];
+  const mVote = voteForAgentTasks(tasks, 'claude');
+  const cVote = voteForAgentTasks(tasks, 'antigravity');
+
+  magiScene = (claudeActive || agyActive || balthasarBusy) ? 'pending' : 'live';
+  magiVotes = { balthasar: bVote, melchior: mVote, casper: cVote };
+  setMagiLinks(balthasarBusy || claudeActive, balthasarBusy || agyActive, agyActive);
+  renderMagi();
+}
+
 function syncBalthasarLock() {
   const locked = balthasarBusy;
   const input = $('b-chat-in');
@@ -3863,6 +3925,7 @@ function applyLiveState(state) {
   if (!Array.isArray(state.tasks)) return;
   LIVE_TASKS = state.tasks;
   syncBalthasarLock();
+  syncMagiFromLiveTasks();
   const canvas = $('canvas');
   canvas.innerHTML = '';
   if (activeBalthasarTree) {

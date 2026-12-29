@@ -143,7 +143,32 @@ impl Orchestrator {
                 .ok_or_else(|| OrchestratorError::Message(format!("task #{task_id} not found")))?,
         };
 
-        let wt = match self.wt.create(agent, task_id, "HEAD").await {
+        let mut base_ref = "HEAD".to_string();
+        if agent == "antigravity" {
+            if let Some(pid) = claimed_task.parent_id {
+                if let Ok(siblings) = self.store.list_tasks(None, Some(pid)) {
+                    for sib in siblings.into_iter().rev() {
+                        if sib.owner_agent.as_deref() == Some("claude") {
+                            let cand = sib
+                                .branch_name
+                                .clone()
+                                .filter(|b| !b.trim().is_empty())
+                                .unwrap_or_else(|| format!("agent/claude-{}", sib.id));
+                            if self.wt.branch_exists(&cand).await {
+                                (self.say)(
+                                    "info",
+                                    &format!("antigravity task #{task_id} branching from {cand}"),
+                                );
+                                base_ref = cand;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let wt = match self.wt.create(agent, task_id, &base_ref).await {
             Ok(wt) => {
                 (self.say)(
                     "info",
@@ -397,6 +422,18 @@ impl Orchestrator {
 
     async fn review_and_merge(&self, task: &Task, agent: &str) -> Result<(), OrchestratorError> {
         let branch = task.branch_name.as_deref().unwrap_or("");
+        let (dirname, _) = WorktreeManager::name(agent, task.id);
+        let wt_dir = self.wt.root.join(&dirname);
+        if wt_dir.exists() {
+            let wt_obj = magi_git::Worktree {
+                path: wt_dir.clone(),
+                branch: branch.to_string(),
+            };
+            let _ = self
+                .wt
+                .commit_if_dirty(&wt_obj, &format!("chore(magi): auto-commit task #{} ({agent})", task.id))
+                .await;
+        }
         let (stat, patch) = self.wt.diff(branch, "HEAD").await?;
         let summary = task.summary.as_deref().unwrap_or("");
         let stat_display = if stat.is_empty() {

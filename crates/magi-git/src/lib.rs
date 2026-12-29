@@ -184,10 +184,37 @@ impl WorktreeManager {
         Ok(found)
     }
 
+    pub async fn branch_exists(&self, branch: &str) -> bool {
+        let rev = format!("refs/heads/{branch}");
+        self.git(&["rev-parse", "--verify", &rev], None, false)
+            .await
+            .map(|out| !out.trim().is_empty())
+            .unwrap_or(false)
+    }
+
+    pub async fn commit_if_dirty(&self, wt: &Worktree, msg: &str) -> Result<bool, GitError> {
+        let status = self
+            .git(&["status", "--porcelain"], Some(&wt.path), false)
+            .await?;
+        if status.trim().is_empty() {
+            return Ok(false);
+        }
+        self.git(&["add", "-A"], Some(&wt.path), true).await?;
+        let committed = self
+            .git(&["commit", "-m", msg], Some(&wt.path), false)
+            .await?;
+        Ok(!committed.trim().is_empty())
+    }
+
     pub async fn diff(&self, branch: &str, base: &str) -> Result<(String, String), GitError> {
         let range = format!("{base}...{branch}");
-        let stat = self.git(&["diff", "--stat", &range], None, true).await?;
-        let patch = self.git(&["diff", &range], None, true).await?;
+        let Ok(stat) = self.git(&["diff", "--stat", &range], None, true).await else {
+            return Ok((String::new(), String::new()));
+        };
+        let patch = self
+            .git(&["diff", &range], None, true)
+            .await
+            .unwrap_or_default();
         Ok((stat, patch))
     }
 
