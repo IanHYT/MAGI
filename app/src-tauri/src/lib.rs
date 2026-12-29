@@ -31,6 +31,16 @@ pub struct ClaudeLimitSnapshot {
     pub error: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct AgyLimitSnapshot {
+    pub session_pct: Option<u32>,
+    pub session_reset_iso: Option<String>,
+    pub week_pct: Option<u32>,
+    pub week_reset_iso: Option<String>,
+    pub updated_at: Option<String>,
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct UsageStats {
     pub claude_runs: u32,
@@ -40,6 +50,7 @@ pub struct UsageStats {
     pub agy_runs: u32,
     pub agy_turns: u64,
     pub agy_available: bool,
+    pub agy_limits: Option<AgyLimitSnapshot>,
 }
 
 impl Default for UsageStats {
@@ -52,8 +63,92 @@ impl Default for UsageStats {
             agy_runs: 0,
             agy_turns: 0,
             agy_available: AntigravityRunner::new().available(),
+            agy_limits: None,
         }
     }
+}
+
+fn parse_agy_usage(raw: &str) -> AgyLimitSnapshot {
+    let mut snap = AgyLimitSnapshot::default();
+    for line in raw.lines() {
+        let cols: Vec<&str> = line.split('\t').map(str::trim).collect();
+        if cols.len() < 3 || cols[0] != "Gemini Models" {
+            continue;
+        }
+        let used_pct = cols[2]
+            .strip_suffix('%')
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .map(|rem| 100u32.saturating_sub(rem.min(100)));
+        let reset_iso = cols
+            .get(3)
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        if cols[1].contains("Five Hour") {
+            snap.session_pct = used_pct;
+            snap.session_reset_iso = reset_iso;
+        } else if cols[1].contains("Weekly") {
+            snap.week_pct = used_pct;
+            snap.week_reset_iso = reset_iso;
+        }
+    }
+    snap.updated_at = Some(now_epoch_s());
+    if snap.session_pct.is_none() && snap.week_pct.is_none() {
+        let first = raw
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("no agy usage output");
+        snap.error = Some(first.chars().take(120).collect());
+    }
+    snap
+}
+
+async fn fetch_agy_limits() -> AgyLimitSnapshot {
+    let mut cmd = tokio::process::Command::new("agy");
+    cmd.arg("usage")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
+
+    let out = match tokio::time::timeout(Duration::from_secs(20), cmd.output()).await {
+        Ok(Ok(o)) => o,
+        Ok(Err(e)) => {
+            return AgyLimitSnapshot {
+                updated_at: Some(now_epoch_s()),
+                error: Some(format!("agy usage spawn failed: {e}")),
+                ..Default::default()
+            };
+        }
+        Err(_) => {
+            return AgyLimitSnapshot {
+                updated_at: Some(now_epoch_s()),
+                error: Some("agy usage timed out".to_string()),
+                ..Default::default()
+            };
+        }
+    };
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let snap = parse_agy_usage(&stdout);
+    if snap.session_pct.is_some() || snap.week_pct.is_some() {
+        snap
+    } else if !stderr.trim().is_empty() {
+        parse_agy_usage(&stderr)
+    } else {
+        snap
+    }
+}
+
+fn spawn_agy_usage_refresh(usage: Arc<std::sync::Mutex<UsageStats>>) {
+    tauri::async_runtime::spawn(async move {
+        let snap = fetch_agy_limits().await;
+        if let Ok(mut g) = usage.lock() {
+            g.agy_limits = Some(snap);
+        }
+    });
 }
 
 fn parse_pct_and_reset(line: &str) -> (Option<u32>, Option<String>) {
@@ -784,6 +879,8 @@ fn spawn_agent_task(
                 }
             }
             Err(err) => {
+                let reason = format!("Task failed: {err} — choose Retry to re-run, Skip, or Abort.");
+                let _ = store.block_task(task_id, &agent_bg, &reason);
                 let _ = app_bg.emit(
                     "magi://log",
                     json!({
@@ -792,12 +889,14 @@ fn spawn_agent_task(
                         "agent": agent_bg.to_uppercase(),
                         "task_id": task_id,
                         "title": format!("#{task_id}"),
-                        "msg": format!("task failed: {err}"),
+                        "msg": reason,
                     }),
                 );
             }
         }
-        if agent_bg != "antigravity" {
+        if agent_bg == "antigravity" {
+            spawn_agy_usage_refresh(Arc::clone(&usage));
+        } else {
             spawn_claude_usage_refresh(Arc::clone(&usage));
         }
         if let Ok(mut g) = running_cleanup.lock() {
@@ -1831,6 +1930,18 @@ async fn refresh_claude_usage(state: State<'_, AppState>) -> Result<Value, Strin
     }))
 }
 
+#[tauri::command]
+async fn refresh_agy_usage(state: State<'_, AppState>) -> Result<Value, String> {
+    let snap = fetch_agy_limits().await;
+    if let Ok(mut g) = state.usage.lock() {
+        g.agy_limits = Some(snap.clone());
+    }
+    Ok(json!({
+        "ok": snap.error.is_none(),
+        "agy_limits": snap,
+    }))
+}
+
 pub fn run() {
     let state = AppState::from_env().expect("failed to initialize MAGI app state");
     tauri::Builder::default()
@@ -1849,9 +1960,10 @@ pub fn run() {
             let usage_bg = Arc::clone(&st.usage);
             tauri::async_runtime::spawn(async move {
                 loop {
-                    let snap = fetch_claude_limits().await;
+                    let (c_snap, a_snap) = tokio::join!(fetch_claude_limits(), fetch_agy_limits());
                     if let Ok(mut g) = usage_bg.lock() {
-                        g.claude_limits = Some(snap);
+                        g.claude_limits = Some(c_snap);
+                        g.agy_limits = Some(a_snap);
                     }
                     tokio::time::sleep(Duration::from_secs(180)).await;
                 }
@@ -1870,6 +1982,7 @@ pub fn run() {
             set_power_mode,
             get_diagnostics,
             refresh_claude_usage,
+            refresh_agy_usage,
             list_ollama_models,
             set_ollama_model,
             read_magi_md,
@@ -1915,6 +2028,21 @@ mod tests {
         assert!(traversed.is_none(), "path traversal must be blocked");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_agy_usage_extracts_gemini_limits() {
+        let sample = "\
+Gemini Models\tWeekly Limit Remaining\t65%\t2027-01-03T17:44:59Z
+Gemini Models\tFive Hour Limit Remaining\t95%\t2026-12-29T19:03:45Z
+Claude and GPT models\tWeekly Limit Remaining\t0%\t2027-01-03T17:40:15Z
+";
+        let snap = parse_agy_usage(sample);
+        assert_eq!(snap.session_pct, Some(5));
+        assert_eq!(snap.session_reset_iso.as_deref(), Some("2026-12-29T19:03:45Z"));
+        assert_eq!(snap.week_pct, Some(35));
+        assert_eq!(snap.week_reset_iso.as_deref(), Some("2027-01-03T17:44:59Z"));
+        assert!(snap.error.is_none());
     }
 
     #[test]

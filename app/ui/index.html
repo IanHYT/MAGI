@@ -1708,7 +1708,7 @@
         <div class="q-warn" id="w-claude"></div>
       </div>
 
-      <div class="q-row" id="row-agy">
+      <div class="q-row" id="row-agy" style="cursor:pointer" title="Click to refresh live Antigravity usage limits">
         <div class="q-name">ANTIGRAVITY<small id="agy-sub">Gemini-only</small></div>
         <div class="q-time" id="t-agy">0<span class="ms"> runs</span></div>
         <div class="battery"><div class="cell"><i id="b-agy"></i></div><div class="tokens" id="k-agy">0 / 20 runs</div></div>
@@ -2394,16 +2394,27 @@ function parseResetTime(str) {
   return target.getTime();
 }
 
-function tickClaudeEvaTimer() {
-  if (claudeResetTargetMs == null) return;
-  const rem = Math.max(0, claudeResetTargetMs - Date.now());
+let agyResetTargetMs = null;
+
+function formatEvaTime(targetMs) {
+  const rem = Math.max(0, targetMs - Date.now());
   const totalSec = Math.floor(rem / 1000);
   const hh = String(Math.floor(totalSec / 3600)).padStart(2, '0');
   const mm = String(Math.floor((totalSec % 3600) / 60)).padStart(2, '0');
   const ss = String(totalSec % 60).padStart(2, '0');
   const cc = String(Math.floor((rem % 1000) / 10)).padStart(2, '0');
-  const el = $('t-claude');
-  if (el) el.innerHTML = `${hh}:${mm}:${ss}<span class="ms">:${cc}</span>`;
+  return `${hh}:${mm}:${ss}<span class="ms">:${cc}</span>`;
+}
+
+function tickClaudeEvaTimer() {
+  if (claudeResetTargetMs != null) {
+    const el = $('t-claude');
+    if (el) el.innerHTML = formatEvaTime(claudeResetTargetMs);
+  }
+  if (agyResetTargetMs != null) {
+    const el = $('t-agy');
+    if (el) el.innerHTML = formatEvaTime(agyResetTargetMs);
+  }
 }
 
 function renderDiagnostics(d) {
@@ -2499,12 +2510,33 @@ function renderDiagnostics(d) {
 
     const aRuns = u.agy_runs || 0;
     const aTurns = u.agy_turns || 0;
-    const aPct = Math.min(100, (aRuns / 20) * 100);
-    $('agy-sub').textContent = u.agy_available ? `Gemini-only • ${aTurns} turns` : 'Gemini-only • agy CLI not installed';
-    $('t-agy').innerHTML = `${aRuns}<span class="ms"> runs</span>`;
-    $('row-agy').style.setProperty('--c', !u.agy_available ? '#ff8d00' : aPct > 80 ? '#ff2a1f' : aPct > 50 ? '#ffd400' : '#3caee0');
-    $('b-agy').style.width = Math.max(aRuns > 0 ? 5 : 0, aPct).toFixed(1) + '%';
-    $('k-agy').innerHTML = u.agy_available ? `${aRuns} <small>/ 20 session runs</small>` : '<small>install agy</small>';
+    const aLim = u.agy_limits;
+    let aPct;
+    if (aLim && aLim.session_pct != null) {
+      const sPct = Math.max(0, Math.min(100, Number(aLim.session_pct)));
+      const wPct = aLim.week_pct != null ? Number(aLim.week_pct) : null;
+      aPct = sPct;
+      const parsedAgy = aLim.session_reset_iso ? Date.parse(aLim.session_reset_iso) : NaN;
+      $('agy-sub').textContent = `Gemini-only • ${aRuns} runs`;
+      if (!Number.isNaN(parsedAgy)) {
+        agyResetTargetMs = parsedAgy;
+        $('t-agy').innerHTML = formatEvaTime(parsedAgy);
+      } else {
+        agyResetTargetMs = null;
+        $('t-agy').innerHTML = `${sPct}%<span class="ms"> 5h</span>`;
+      }
+      $('row-agy').style.setProperty('--c', sPct > 80 ? '#ff2a1f' : sPct > 50 ? '#ffd400' : '#3caee0');
+      $('b-agy').style.width = Math.max(sPct > 0 ? 4 : 0, sPct).toFixed(1) + '%';
+      $('k-agy').innerHTML = `5h ${sPct}% • 7d ${wPct != null ? wPct + '%' : '?'} <small>click to refresh</small>`;
+    } else {
+      agyResetTargetMs = null;
+      aPct = Math.min(100, (aRuns / 20) * 100);
+      $('agy-sub').textContent = u.agy_available ? ((aLim && aLim.error) ? `Gemini-only • usage err` : `Gemini-only • ${aTurns} turns`) : 'Gemini-only • agy CLI not installed';
+      $('t-agy').innerHTML = `${aRuns}<span class="ms"> runs</span>`;
+      $('row-agy').style.setProperty('--c', !u.agy_available ? '#ff8d00' : aPct > 80 ? '#ff2a1f' : aPct > 50 ? '#ffd400' : '#3caee0');
+      $('b-agy').style.width = Math.max(aRuns > 0 ? 5 : 0, aPct).toFixed(1) + '%';
+      $('k-agy').innerHTML = u.agy_available ? `${aRuns} <small>/ 20 session runs</small>` : '<small>install agy</small>';
+    }
     worstPct = Math.max(worstPct, aPct);
   }
 
@@ -2541,7 +2573,8 @@ async function pollDiagnostics() {
         claude_limits: { session_pct: 45, session_window: '2h 22m of 5h', session_reset: 'Dec 29, 9:50pm', week_pct: 7, week_reset: 'Jan 5, 2027, 7am', updated_at: '19:15:00', error: null },
         agy_runs: 0,
         agy_turns: 0,
-        agy_available: false,
+        agy_available: true,
+        agy_limits: { session_pct: 5, session_reset_iso: new Date(Date.now() + 4 * 3600 * 1000).toISOString(), week_pct: 35, week_reset_iso: '2027-01-03T17:44:59Z', updated_at: '22:14:00', error: null },
       },
     });
     return;
@@ -2754,6 +2787,20 @@ async function planWithBalthasar() {
     setBalthasarBusy(false);
   }
 }
+
+$('row-agy').addEventListener('click', async () => {
+  if (!window.MAGI_BRIDGE.isTauri) {
+    pollDiagnostics();
+    return;
+  }
+  $('agy-sub').textContent = 'refreshing agy usage…';
+  try {
+    await window.MAGI_BRIDGE.invoke('refresh_agy_usage');
+    await pollDiagnostics();
+  } catch (err) {
+    termLog('AGY', 'USAGE', 'refresh_agy_usage failed: ' + err, 'err');
+  }
+});
 
 $('row-claude').addEventListener('click', async () => {
   if (!window.MAGI_BRIDGE.isTauri) {

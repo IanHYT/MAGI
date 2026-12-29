@@ -394,7 +394,7 @@ impl Store {
         self.tx(|conn| {
             let sql = format!(
                 "UPDATE tasks SET status='in_progress', owner_agent=?1, updated_at={NOW_SQL} \
-                 WHERE id=?2 AND status='open'"
+                 WHERE id=?2 AND (status='open' OR (status='in_progress' AND owner_agent=?1))"
             );
             let changed = conn.execute(&sql, params![agent_id, task_id])?;
             let Some(task) = fetch_task(conn, task_id)? else {
