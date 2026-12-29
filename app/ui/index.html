@@ -495,6 +495,18 @@
   .connection.magi-link-active {
     animation: linkPulse .75s infinite ease-in-out;
   }
+  .magi-spin {
+    display: inline-block;
+    width: 10px;
+    height: 10px;
+    border: 2px solid currentColor;
+    border-top-color: transparent;
+    border-radius: 50%;
+    animation: magiSpin .75s linear infinite;
+    vertical-align: middle;
+    margin-right: 6px;
+  }
+  @keyframes magiSpin { to { transform: rotate(360deg); } }
   body.theme-normal .connection.magi-link-active {
     animation: softPulse 1.4s infinite ease-in-out;
     background: #25f2b4;
@@ -1946,7 +1958,18 @@ function refreshDrawer() {
 
     const p = el.pending;
     const busy = Boolean(el.optBusy || (el.taskId != null && PENDING_OPT_TASKS.has(el.taskId)));
-    if (el.isBalthasarTree && !p) {
+    const dSend = $('d-send');
+    if (dSend) {
+      dSend.disabled = Boolean(el.chatBusy);
+      dSend.textContent = el.chatBusy ? 'Thinking…' : 'send';
+    }
+    if (el.chatBusy) {
+      ctxEl.className = 'warn';
+      ctxEl.innerHTML = '<span class="magi-spin"></span>Message received — agent is thinking… wait before sending another message.';
+      optsEl.innerHTML = el.isBalthasarTree
+        ? `<button data-escalate="haiku" disabled>Escalate to Haiku</button>`
+        : '';
+    } else if (el.isBalthasarTree && !p) {
       ctxEl.className = el.truncated ? 'warn' : '';
       ctxEl.textContent = el.truncated
         ? 'Local model hit max_tokens — escalate to Claude Haiku for a complete answer.'
@@ -2221,11 +2244,16 @@ function sendChat() {
 
   if (drawerTarget.kind === 'tree') {
     const el = drawerTarget.ref;
+    if (el.isBalthasarTree && el.chatBusy) {
+      return;
+    }
     el.hint = val;
     el.say('you: ' + val, 'you');
     if (el.isBalthasarTree) {
+      el.chatBusy = true;
       el.treeHistory = Array.isArray(el.treeHistory) ? el.treeHistory : [];
       el.treeHistory.push({ role: 'user', content: val });
+      refreshDrawer();
       if (window.MAGI_BRIDGE.isTauri) {
         window.MAGI_BRIDGE.invoke('local_chat', { messages: el.treeHistory })
           .then(res => {
@@ -2235,13 +2263,13 @@ function sendChat() {
             el.treeHistory.push({ role: 'assistant', content: reply });
             el.logs.push({ ts: ts(), msg: `[${provider}] ${reply}`, lvl: el.truncated ? 'warn' : '' });
             termLog('BALTHASAR • 1', provider, reply.replace(/\s+/g, ' ').slice(0, 140), el.truncated ? 'warn' : 'ok');
-            if (drawerTarget && drawerTarget.kind === 'tree' && drawerTarget.ref === el) {
-              refreshDrawer();
-            }
           })
           .catch(err => {
             el.logs.push({ ts: ts(), msg: `[ERROR] ${err}`, lvl: 'err' });
             termLog('BALTHASAR • 1', 'ERR', String(err), 'err');
+          })
+          .finally(() => {
+            el.chatBusy = false;
             if (drawerTarget && drawerTarget.kind === 'tree' && drawerTarget.ref === el) {
               refreshDrawer();
             }
@@ -2251,6 +2279,7 @@ function sendChat() {
           const reply = `Demo tree reply: got "${val}".`;
           el.treeHistory.push({ role: 'assistant', content: reply });
           el.logs.push({ ts: ts(), msg: `[DEMO] ${reply}`, lvl: '' });
+          el.chatBusy = false;
           if (drawerTarget && drawerTarget.kind === 'tree' && drawerTarget.ref === el) {
             refreshDrawer();
           }
@@ -2830,6 +2859,8 @@ async function sendToBalthasar() {
   }
 
   setBalthasarBusy(true);
+  bTree.tree.chatBusy = true;
+  refreshDrawer();
   try {
     const res = await window.MAGI_BRIDGE.invoke('local_chat', { messages: bTree.tree.treeHistory });
     const provider = (res && res.provider) ? res.provider.toUpperCase() : 'LOCAL';
@@ -2841,7 +2872,9 @@ async function sendToBalthasar() {
     bTree.finishFail(String(err));
     bTree.reply('ERROR', String(err), 'err');
   } finally {
+    bTree.tree.chatBusy = false;
     setBalthasarBusy(false);
+    refreshDrawer();
   }
 }
 
