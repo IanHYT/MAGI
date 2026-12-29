@@ -1947,6 +1947,39 @@
     background: #2e3338;
     border-left-color: #6ea8fe;
   }
+
+  /* Spinning ASCII Rei Chiquita plush companion */
+  #rei-box {
+    border-top: 2px solid var(--amber-dim);
+    padding: 10px 6px 8px;
+    text-align: center;
+    background: #05080d;
+    user-select: none;
+  }
+  #rei-ascii {
+    margin: 0 auto;
+    font: bold 10px/1.08 'Lucida Console', monospace;
+    color: #7fd4ff;
+    text-shadow: 0 0 6px rgba(127, 212, 255, 0.55);
+    display: inline-block;
+    text-align: left;
+  }
+  #rei-cap {
+    margin-top: 4px;
+    font-size: 9px;
+    letter-spacing: .12em;
+    color: #7fd4ff;
+    opacity: .8;
+  }
+  body.theme-normal #rei-box {
+    border-top: 1px solid #303030;
+    background: #171a1f;
+  }
+  body.theme-normal #rei-ascii,
+  body.theme-normal #rei-cap {
+    color: #9ec5e5;
+    text-shadow: none;
+  }
 </style>
 </head>
 <body>
@@ -2105,6 +2138,10 @@
     <aside id="qc-sidebar">
       <button id="qc-new-btn">+ New Chat</button>
       <div id="qc-list"></div>
+      <div id="rei-box" title="Rei Chiquita">
+        <pre id="rei-ascii"></pre>
+        <div id="rei-cap">REI CHIQUITA</div>
+      </div>
     </aside>
     <div id="qc-main">
       <div id="qc-head">
@@ -4610,6 +4647,80 @@ $('qc-in').addEventListener('keydown', e => {
     sendQuickChat();
   }
 });
+
+// ==================== SPINNING ASCII REI CHIQUITA ====================
+const REI_FRAMES = [
+  // Front (plush face + chibi bob hair)
+  [
+    '     .--------.     ',
+    '   .`  ////////`.   ',
+    '  /   ////||\\\\\\  \\  ',
+    ' |   /  _    _  \\ | ',
+    ' |   | (o)  (o) | | ',
+    ' |   \\    __    / | ',
+    '  \\___`--.__.--`_/  ',
+    '     _|__[00]__|_   ',
+    '    /  |  ==  |  \\  ',
+    '   (__/________\\__) ',
+    '       |_|  |_|     ',
+  ].join('\n'),
+  // Turned right (3/4 profile)
+  [
+    '      .-------.     ',
+    '    .` ////////`.   ',
+    '   /  /////////  \\  ',
+    '  |  ////  _   \\  | ',
+    '  |  ///  (o)   | | ',
+    '  |  ///    _   / | ',
+    '   \\_//`--.__.-`_/  ',
+    '     _|_[00]_|_     ',
+    '    /  | == |  \\    ',
+    '   (__/______\\__)   ',
+    '       |_| |_|      ',
+  ].join('\n'),
+  // Back (chibi blue bob hair)
+  [
+    '     .--------.     ',
+    '   .` /////////`.   ',
+    '  / //////////// \\  ',
+    ' | ////////////// | ',
+    ' | ////////////// | ',
+    ' | ////////////// | ',
+    '  \\//////////////_/ ',
+    '     _|________|_   ',
+    '    /  |  []  |  \\  ',
+    '   (__/________\\__) ',
+    '       |_|  |_|     ',
+  ].join('\n'),
+  // Turned left (3/4 profile)
+  [
+    '     .-------.      ',
+    '   .`\\\\\\\\\\\\\\ `.    ',
+    '  /  \\\\\\\\\\\\\\\\\\  \\   ',
+    ' |  /   _  \\\\\\\\  |  ',
+    ' | |   (o)  \\\\\\  |  ',
+    ' | \\   _    \\\\\\  |  ',
+    '  \\_`-.--__`\\\\__/   ',
+    '     _|_[00]_|_     ',
+    '    /  | == |  \\    ',
+    '   (__/______\\__)   ',
+    '      |_| |_|       ',
+  ].join('\n'),
+];
+let reiIdx = 0;
+function spinReiTick() {
+  const pre = $('rei-ascii');
+  const cap = $('rei-cap');
+  if (pre) {
+    pre.textContent = REI_FRAMES[reiIdx % REI_FRAMES.length];
+    reiIdx = (reiIdx + 1) % REI_FRAMES.length;
+  }
+  if (cap) {
+    cap.textContent = qcBusy ? 'REI CHIQUITA // THINKING…' : 'REI CHIQUITA';
+  }
+  setTimeout(spinReiTick, qcBusy ? 120 : 320);
+}
+spinReiTick();
 
 loadQuickChats();
 const initViewParam = new URLSearchParams(location.search).get('view');
