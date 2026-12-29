@@ -8,16 +8,23 @@ html { background:#000; min-height:100vh; }
 body { margin:15px; font-family:'Lucida Console',monospace; }
 .panel { max-width:760px; margin:0 auto; aspect-ratio:16/9; container-type:size; position:relative; overflow:hidden; border:2px solid #ff8d00;
   background:linear-gradient(75deg,#000 0 38%,transparent 38%), linear-gradient(160deg,#d11 0%,#ff8d00 35%,#f5e400 60%,#35c25a 100%); }
-.panel::before { content:''; position:absolute; inset:0; background:#000; clip-path:polygon(0 0,100% 0,100% 100%,18% 100%,3% 22%,0 22%); opacity:.0; }
-.inner { position:absolute; inset:4cqh 3cqw; display:flex; flex-direction:column; gap:3cqh; }
+.inner { position:absolute; inset:3cqh 3cqw; display:flex; flex-direction:column; gap:2.5cqh; }
 .label { color:#ff8d00; font:bold 4cqh 'Lucida Console',monospace; letter-spacing:.08em; background:#000; align-self:flex-start; padding:.5cqh 1.5cqw; }
-.row { background:#000; border:2px solid #ff8d00; padding:2cqh 2cqw; display:grid; grid-template-columns:auto 1fr; align-items:center; column-gap:3cqw; }
-.name { color:#ff8d00; font:bold 4.5cqh 'Lucida Console',monospace; width:19cqw; }
+.row { background:#000; border:2px solid #ff8d00; padding:1.6cqh 2cqw; display:grid; grid-template-columns:19cqw 1fr; align-items:center; column-gap:3cqw; }
+.name { color:#ff8d00; font:bold 4.5cqh 'Lucida Console',monospace; }
 .name small { display:block; font-weight:normal; font-size:2.6cqh; opacity:.8; }
-.time { color:#ffb000; font:bold 15cqh 'Lucida Console',monospace; text-shadow:0 0 1.2cqh #ff8d00; letter-spacing:.02em; white-space:nowrap; }
-.time .ms { font-size:7cqh; color:#ff8d00; }
-.bar { grid-column:1/3; height:2cqh; margin-top:1.5cqh; background:#1f1203; border:1px solid #ff8d00; }
-.bar i { display:block; height:100%; background:repeating-linear-gradient(90deg,#ff8d00 0 6px,#000 6px 8px); }
+.time { color:#ffb000; font:bold 13cqh 'Lucida Console',monospace; text-shadow:0 0 1.2cqh #ff8d00; white-space:nowrap; }
+.time .ms { font-size:6cqh; color:#ff8d00; }
+.battery { grid-column:1/3; display:flex; align-items:center; gap:1.5cqw; margin-top:1.2cqh; }
+.cell { flex:1; height:3.6cqh; border:2px solid #ff8d00; padding:2px; position:relative; }
+.cell::after { content:''; position:absolute; right:-1.3cqw; top:25%; height:50%; width:.9cqw; background:#ff8d00; }
+.cell i { display:block; height:100%; width:0; background:repeating-linear-gradient(90deg,var(--c) 0 6px,#000 6px 8px); }
+.tokens { color:var(--c); font:bold 2.9cqh 'Lucida Console',monospace; white-space:nowrap; min-width:30cqw; text-align:right; }
+.tokens small { opacity:.75; font-weight:normal; }
+.warn { grid-column:1/3; margin-top:.8cqh; font:bold 2.7cqh 'Lucida Console',monospace; color:#ffd400; display:none; }
+.row.hot .warn { display:block; animation:soft 2.4s ease-in-out infinite; }
+@keyframes soft { 50% { opacity:.45; } }
+.row.hot { border-color:#ffd400; }
 .state { display:flex; gap:1.5cqw; background:#000; padding:1cqh 1.5cqw; align-self:flex-start; }
 .state span { border:2px solid #a41413; color:#a41413; font:bold 3cqh 'Lucida Console',monospace; padding:.4cqh 1.2cqw; }
 .state span.on { background:#a41413; color:#000; }
@@ -31,31 +38,53 @@ body { margin:15px; font-family:'Lucida Console',monospace; }
 <body>
 <div class="panel"><div class="inner">
   <div class="label">QUOTA RESET COUNTDOWN</div>
-  <div class="row" id="row-agy"><div class="name">ANTIGRAVITY<small>plan window</small></div><div class="time" id="t-agy"></div><div class="bar"><i id="b-agy"></i></div></div>
-  <div class="row" id="row-claude"><div class="name">CLAUDE CODE<small>5h session</small></div><div class="time" id="t-claude"></div><div class="bar"><i id="b-claude"></i></div></div>
+  <div class="row" id="row-agy"><div class="name">ANTIGRAVITY<small>plan window</small></div><div class="time" id="t-agy"></div>
+    <div class="battery"><div class="cell"><i id="b-agy"></i></div><div class="tokens" id="k-agy"></div></div><div class="warn" id="w-agy"></div></div>
+  <div class="row" id="row-claude"><div class="name">CLAUDE CODE<small>5h session</small></div><div class="time" id="t-claude"></div>
+    <div class="battery"><div class="cell"><i id="b-claude"></i></div><div class="tokens" id="k-claude"></div></div><div class="warn" id="w-claude"></div></div>
   <div class="state" id="state"><span data-s="idle">IDLE</span><span data-s="low">LOW</span><span data-s="normal">NORMAL</span><span data-s="burning">BURNING</span></div>
 </div></div>
-<div class="note">Mockup: reset times and usage are hard-coded demo values.</div>
+<div class="note">Mockup: limits, usage and reset times are demo values. The battery shows tokens LEFT in the window. A yellow warning appears when your average burn rate would empty it before the reset. Live token counts would be estimates counted by the harness until we confirm what Claude Code and agy expose.</div>
 <script>
-const now = Date.now();
-const WINDOWS = { // resetAt = when the quota refills; usedPct = how much of it is spent
-  agy:    { resetAt: now + (3*3600+41*60+12)*1000, span: 5*3600*1000, usedPct: 38 },
-  claude: { resetAt: now + (1*3600+12*60+47)*1000, span: 5*3600*1000, usedPct: 81 },
+const H = 3600e3, t0 = Date.now();
+// limit = tokens in the window, used = tokens spent so far, span = window length, resetAt = when it refills
+const W = {
+  agy:    { limit: 1000000, used: 150000, span: 5*H, resetAt: t0 + (3*H + 41*60e3 + 12e3) },
+  claude: { limit:  500000, used: 405000, span: 5*H, resetAt: t0 + (1*H + 12*60e3 + 47e3) },
 };
 const p2 = n => String(n).padStart(2,'0');
+const fmt = n => n >= 1e6 ? (n/1e6).toFixed(2) + 'M' : Math.round(n/1e3) + 'k';
+const hm = ms => { const m = Math.max(0, Math.round(ms/60e3)); return `${Math.floor(m/60)}h${p2(m%60)}m`; };
+
 function tick() {
-  let worst = 0;
-  for (const [k,w] of Object.entries(WINDOWS)) {
-    const left = Math.max(0, w.resetAt - Date.now());
-    const h = Math.floor(left/3600000), m = Math.floor(left/60000)%60, s = Math.floor(left/1000)%60, ms = Math.floor(left%1000/10);
-    document.getElementById('t-'+k).innerHTML = `${p2(h)}:${p2(m)}:${p2(s)}<span class="ms">.${p2(ms)}</span>`;
-    document.getElementById('b-'+k).style.width = w.usedPct + '%';
-    document.getElementById('row-'+k).classList.toggle('crit', w.usedPct >= 90);
-    worst = Math.max(worst, w.usedPct);
+  const now = Date.now();
+  let worstLeftPct = 100;
+  for (const [k, w] of Object.entries(W)) {
+    const toReset = Math.max(0, w.resetAt - now);
+    const elapsed = w.span - toReset;
+    const rate = w.used / Math.max(elapsed, 1);                    // tokens per ms, average over the window
+    w.used = Math.min(w.limit, w.used + rate * 16);                // demo: keep burning at the same rate
+    const left = w.limit - w.used, leftPct = left / w.limit * 100;
+    const emptyIn = rate > 0 ? left / rate : Infinity;             // ms until empty at the current rate
+    const hot = emptyIn < toReset && left > 0;
+
+    const h = Math.floor(toReset/H), m = Math.floor(toReset/60e3)%60, s = Math.floor(toReset/1e3)%60, cs = Math.floor(toReset%1e3/10);
+    document.getElementById('t-'+k).innerHTML = `${p2(h)}:${p2(m)}:${p2(s)}<span class="ms">.${p2(cs)}</span>`;
+
+    const color = leftPct < 15 ? '#ff3b30' : leftPct < 40 ? '#ffd400' : '#52e691';
+    const row = document.getElementById('row-'+k);
+    row.style.setProperty('--c', color);
+    document.getElementById('b-'+k).style.width = leftPct + '%';
+    document.getElementById('k-'+k).innerHTML = `${fmt(left)} left <small>/ ${fmt(w.limit)} (est.)</small>`;
+    row.classList.toggle('hot', hot);
+    row.classList.toggle('crit', leftPct < 10);
+    if (hot) document.getElementById('w-'+k).textContent = `! burning ~${fmt(rate*H)}/h: empty in ${hm(emptyIn)}, resets in ${hm(toReset)}`;
+    worstLeftPct = Math.min(worstLeftPct, leftPct);
   }
-  const s = worst >= 75 ? 'burning' : worst >= 30 ? 'normal' : worst > 0 ? 'low' : 'idle';
+  const used = 100 - worstLeftPct;
+  const st = used >= 75 ? 'burning' : used >= 30 ? 'normal' : used > 0 ? 'low' : 'idle';
   document.querySelectorAll('#state span').forEach(e => {
-    e.className = e.dataset.s === s ? 'on ' + (s === 'burning' ? '' : s === 'normal' ? 'ok' : 'warn') : '';
+    e.className = e.dataset.s === st ? 'on ' + (st === 'burning' ? '' : st === 'normal' ? 'ok' : 'warn') : '';
   });
   requestAnimationFrame(tick);
 }
