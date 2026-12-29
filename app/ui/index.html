@@ -1942,6 +1942,7 @@ function closeDrawer() {
 $('d-close').onclick = closeDrawer;
 
 const PENDING_OPT_TASKS = new Set();
+let planReviewData = null;
 
 function refreshDrawer() {
   if (!drawerTarget) return;
@@ -1988,6 +1989,17 @@ function refreshDrawer() {
     }
 
     renderLogList(logEl, el.logs);
+  } else if (drawerTarget.kind === 'plan_review' && planReviewData) {
+    $('d-title').textContent = `DELEGATION PLAN #${planReviewData.parentId}`;
+    metaEl.classList.remove('show');
+    metaEl.innerHTML = '';
+    ctxEl.className = 'warn';
+    ctxEl.textContent = planReviewData.planPath || 'Review plan — type overrides below, then Approve & Run Plan.';
+    optsEl.innerHTML = '<button data-plan-opt="approve" class="opt-ok">Approve & Run Plan</button><button data-plan-opt="cancel" class="opt-bad">Cancel Plan</button>';
+    const ovBlock = planReviewData.overrides
+      ? `<div class="warn" style="margin-top:10px;border-top:1px solid #555;padding-top:8px;"><b>OVERRIDES QUEUED:</b>\n${escapeHtml(planReviewData.overrides)}</div>`
+      : '';
+    logEl.innerHTML = `<div style="white-space:pre-wrap;font-size:11px;">${escapeHtml(planReviewData.planMd || '')}</div>${ovBlock}`;
   } else if (drawerTarget.kind === 'branches') {
     $('d-title').textContent = `GIT BRANCHES (${LIVE_BRANCHES.length})`;
     metaEl.classList.remove('show');
@@ -2192,6 +2204,33 @@ $('d-opts').onclick = e => {
     return;
   }
 
+  const planOpt = e.target.dataset.planOpt;
+  if (planOpt && drawerTarget.kind === 'plan_review' && planReviewData) {
+    const pid = planReviewData.parentId;
+    const ov = planReviewData.overrides || null;
+    e.target.disabled = true;
+    if (planOpt === 'approve') {
+      window.MAGI_BRIDGE.invoke('approve_plan', { parentId: pid, overrides: ov })
+        .then(res => {
+          termLog('MAGI', 'PLAN', `approved #${pid} (spawned: ${(res.spawned || []).length})`, 'ok');
+          planReviewData = null;
+          closeDrawer();
+          syncLiveState();
+        })
+        .catch(err => termLog('MAGI', 'PLAN ERR', String(err), 'err'));
+    } else if (planOpt === 'cancel') {
+      window.MAGI_BRIDGE.invoke('kill_task_tree', { taskId: pid })
+        .then(() => {
+          termLog('MAGI', 'PLAN', `cancelled plan #${pid}`, 'warn');
+          planReviewData = null;
+          closeDrawer();
+          syncLiveState();
+        })
+        .catch(err => termLog('MAGI', 'PLAN ERR', String(err), 'err'));
+    }
+    return;
+  }
+
   const brOpt = e.target.dataset.branchOpt;
   if (brOpt === 'save') {
     saveTreeSnapshot();
@@ -2292,6 +2331,12 @@ function sendChat() {
     } else {
       setTimeout(() => el.say('ack, noted: ' + val), 650);
     }
+  } else if (drawerTarget.kind === 'plan_review' && planReviewData) {
+    planReviewData.overrides = planReviewData.overrides
+      ? `${planReviewData.overrides}\n- ${val}`
+      : `- ${val}`;
+    termLog('USER', 'OVERRIDE', val, 'you');
+    refreshDrawer();
   } else {
     const k = drawerTarget.ref;
     magiSay(k, 'you: ' + val, 'you');
@@ -2918,8 +2963,20 @@ async function planWithBalthasar() {
       return;
     }
     const count = (res && Array.isArray(res.subtasks)) ? res.subtasks.length : 0;
-    appendBalthasarMsg('', `BALTHASAR • 1 (${provider})`, `Created parent task #${res.task.id} with ${count} subtasks — auto-dispatching assigned agents.`);
+    appendBalthasarMsg('', `BALTHASAR • 1 (${provider})`, `Created plan #${res.task.id} (${count} subtasks) — review & approve in the drawer before launching.`);
     bTree.finishOk(provider);
+    if (res && res.plan_md) {
+      planReviewData = {
+        parentId: res.task.id,
+        planMd: res.plan_md,
+        planPath: res.plan_path || '',
+        overrides: '',
+      };
+      drawerTarget = { kind: 'plan_review', ref: res.task.id };
+      $('drawer').classList.add('open');
+      document.body.classList.add('drawer-open');
+      refreshDrawer();
+    }
     await syncLiveState();
   } catch (err) {
     bTree.finishFail(String(err));
@@ -3836,7 +3893,7 @@ function renderLiveTreeNode(task, byParent) {
         await syncLiveState();
       },
     };
-  } else if (task.status === 'open') {
+  } else if (task.status === 'open' && !LIVE_TASKS.some(t => t.parent_id === task.id)) {
     pendingOptions = {
       ask: 'Task is open and ready to run.',
       options: ['Run Claude'],

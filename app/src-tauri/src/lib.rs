@@ -776,6 +776,8 @@ fn spawn_agent_task(
     let agent_bg = agent.clone();
     let strength_bg = strength.to_string();
     let repo_label = repo.to_string_lossy().to_string();
+    let db_path_bg = db_path.clone();
+    let pending_ask_bg = Arc::clone(&pending_ask);
     let running_cleanup = Arc::clone(&running_tasks);
     let handle = tauri::async_runtime::spawn(async move {
         // Pre-edit repository permission gate
@@ -884,6 +886,39 @@ fn spawn_agent_task(
                         Arc::clone(&usage),
                         Arc::clone(&graph_busy),
                     );
+                    // Auto-chain Antigravity test-suite siblings once all non-AGY siblings finish done.
+                    if agent_bg != "antigravity" {
+                        if let Some(pid) = task.parent_id {
+                            if let Ok(siblings) = store.list_tasks(None, Some(pid)) {
+                                let all_non_agy_done = siblings.iter().all(|s| {
+                                    let d = s.description.to_lowercase();
+                                    let is_agy = d.contains("[agent: antigravity");
+                                    is_agy || s.status == "done"
+                                });
+                                if all_non_agy_done {
+                                    for sib in siblings {
+                                        let d = sib.description.to_lowercase();
+                                        if sib.status == "open" && d.contains("[agent: antigravity") {
+                                            let strength = parse_strength_from_desc(&sib.description);
+                                            let _ = spawn_agent_task(
+                                                app_bg.clone(),
+                                                repo.clone(),
+                                                db_path_bg.clone(),
+                                                store.clone(),
+                                                Arc::clone(&pending_ask_bg),
+                                                Arc::clone(&running_cleanup),
+                                                Arc::clone(&graph_busy),
+                                                Arc::clone(&usage),
+                                                sib.id,
+                                                "antigravity",
+                                                &strength,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
             Err(err) => {
@@ -2033,13 +2068,35 @@ async fn escalate_haiku(
     }))
 }
 
+fn parse_agent_from_desc(desc: &str) -> String {
+    let low = desc.to_lowercase();
+    if low.contains("[agent: antigravity") {
+        "antigravity".to_string()
+    } else if low.contains("[agent: local") {
+        "local".to_string()
+    } else {
+        "claude".to_string()
+    }
+}
+
+fn parse_strength_from_desc(desc: &str) -> String {
+    let low = desc.to_lowercase();
+    if low.contains("strength: heavy") {
+        "heavy".to_string()
+    } else if low.contains("strength: light") {
+        "light".to_string()
+    } else {
+        "medium".to_string()
+    }
+}
+
 #[tauri::command]
 async fn plan_goal(
     app: AppHandle,
     state: State<'_, AppState>,
     goal: String,
 ) -> Result<Value, String> {
-    let (repo, db_path, store) = state.ctx_clone()?;
+    let (repo, _db_path, store) = state.ctx_clone()?;
     let mut claude_plan: Option<(String, Vec<magi_runners::Subtask>)> = None;
     if coordinator_mode(&store) == "claude" {
         let decomp_prompt = format!(
@@ -2088,7 +2145,7 @@ async fn plan_goal(
         }));
     }
 
-    let desc = format!("Decomposed by backup power ({provider})");
+    let desc = format!("Decomposed by {provider} (awaiting plan approval)");
     let parent_res = store
         .create_task(&goal, &desc, None)
         .map_err(|e| e.to_string())?;
@@ -2104,8 +2161,8 @@ async fn plan_goal(
         .get("id")
         .and_then(|v| v.as_i64())
         .ok_or("missing parent task id")?;
-    let power_mode = store.get_power_mode().unwrap_or_else(|_| "normal".to_string());
     let mut subtasks = Vec::new();
+    let mut md_rows = Vec::new();
     for spec in specs {
         let child_desc = format!(
             "[agent: {} | strength: {}]\n{}",
@@ -2116,27 +2173,35 @@ async fn plan_goal(
             .map_err(|e| e.to_string())?;
         if child_res.get("ok").and_then(|v| v.as_bool()) == Some(true) {
             if let Some(child) = child_res.get("task").cloned() {
-                if let Some(child_id) = child.get("id").and_then(|v| v.as_i64()) {
-                    if spec.agent != "local" && power_mode != "low_power" {
-                        let _ = spawn_agent_task(
-                            app.clone(),
-                            repo.clone(),
-                            db_path.clone(),
-                            store.clone(),
-                            Arc::clone(&state.pending_ask),
-                            Arc::clone(&state.running_tasks),
-                            Arc::clone(&state.graph_busy),
-                            Arc::clone(&state.usage),
-                            child_id,
-                            &spec.agent,
-                            &spec.strength,
-                        );
-                    }
-                }
+                let cid = child.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
+                md_rows.push(format!(
+                    "| #{cid} | {} | `{}` | `{}` | {} |",
+                    spec.title.replace('|', "/"),
+                    spec.agent,
+                    spec.strength,
+                    spec.description.replace('\n', " ").replace('|', "/")
+                ));
                 subtasks.push(child);
             }
         }
     }
+
+    let plan_md = format!(
+        "# Delegation Plan #{parent_id}\n\n\
+        **Goal:** {goal}\n\
+        **Coordinator:** `{provider}`\n\
+        **Subtasks:** {}\n\n\
+        | Task | Title | Agent | Strength | Description |\n\
+        |---|---|---|---|---|\n{}\n\n\
+        > Review before launching. Type any overrides below and click **Approve & Run Plan**.\n",
+        subtasks.len(),
+        md_rows.join("\n")
+    );
+    let harness_dir = repo.join(".harness");
+    let _ = std::fs::create_dir_all(&harness_dir);
+    let plan_path = harness_dir.join(format!("plan-{parent_id}.md"));
+    let _ = std::fs::write(&plan_path, &plan_md);
+
     let _ = app.emit(
         "magi://log",
         json!({
@@ -2144,7 +2209,7 @@ async fn plan_goal(
             "lvl": "ok",
             "agent": "MAGI",
             "title": "PLAN",
-            "msg": format!("planned goal via {provider}: {} subtasks auto-dispatched", subtasks.len()),
+            "msg": format!("wrote {} ({} subtasks awaiting approval)", plan_path.display(), subtasks.len()),
         }),
     );
     emit_state(&app, &repo, &store, &state.usage);
@@ -2154,7 +2219,72 @@ async fn plan_goal(
         "chat_only": false,
         "task": parent,
         "subtasks": subtasks,
+        "plan_md": plan_md,
+        "plan_path": plan_path.to_string_lossy(),
     }))
+}
+
+#[tauri::command]
+async fn approve_plan(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    parent_id: i64,
+    overrides: Option<String>,
+) -> Result<Value, String> {
+    let (repo, db_path, store) = state.ctx_clone()?;
+    let children = store.list_tasks(None, Some(parent_id)).map_err(|e| e.to_string())?;
+    let override_txt = overrides.as_deref().map(str::trim).filter(|s| !s.is_empty());
+
+    let mut claude_children = Vec::new();
+    let mut agy_children = Vec::new();
+    for ch in children {
+        if ch.status != "open" {
+            continue;
+        }
+        let agent = parse_agent_from_desc(&ch.description);
+        let strength = parse_strength_from_desc(&ch.description);
+        if let Some(ov) = override_txt {
+            let _ = store.send_message(
+                USER,
+                &agent,
+                &format!("[OPERATOR OVERRIDE] {ov}"),
+                Some(ch.id),
+            );
+        }
+        if agent == "claude" {
+            claude_children.push((ch.id, agent, strength));
+        } else if agent == "antigravity" {
+            agy_children.push((ch.id, agent, strength));
+        }
+    }
+
+    let to_spawn = if !claude_children.is_empty() {
+        claude_children
+    } else {
+        agy_children
+    };
+    let mut spawned = Vec::new();
+    for (cid, agent, strength) in to_spawn {
+        if spawn_agent_task(
+            app.clone(),
+            repo.clone(),
+            db_path.clone(),
+            store.clone(),
+            Arc::clone(&state.pending_ask),
+            Arc::clone(&state.running_tasks),
+            Arc::clone(&state.graph_busy),
+            Arc::clone(&state.usage),
+            cid,
+            &agent,
+            &strength,
+        )
+        .is_ok()
+        {
+            spawned.push(cid);
+        }
+    }
+    emit_state(&app, &repo, &store, &state.usage);
+    Ok(json!({ "ok": true, "spawned": spawned }))
 }
 
 #[tauri::command]
@@ -2318,6 +2448,7 @@ pub fn run() {
             local_chat,
             escalate_haiku,
             plan_goal,
+            approve_plan,
             kill_task_tree,
             run_task,
         ])
