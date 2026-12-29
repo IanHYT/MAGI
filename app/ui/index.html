@@ -1698,7 +1698,7 @@
         <div class="q-warn" id="w-vram"></div>
       </div>
 
-      <div class="q-row" id="row-claude">
+      <div class="q-row" id="row-claude" style="cursor:pointer" title="Click to refresh live Claude /usage limits">
         <div class="q-name">CLAUDE CODE<small id="claude-sub">0 runs • 0 turns</small></div>
         <div class="q-time" id="t-claude">$0.00<span class="ms"> est</span></div>
         <div class="battery"><div class="cell"><i id="b-claude"></i></div><div class="tokens" id="k-claude">0 / 20 runs</div></div>
@@ -2405,12 +2405,29 @@ function renderDiagnostics(d) {
     const cRuns = u.claude_runs || 0;
     const cTurns = u.claude_turns || 0;
     const cCost = Number(u.claude_cost_usd || 0);
-    const cPct = Math.min(100, (cRuns / 20) * 100);
-    $('claude-sub').textContent = `${cRuns} runs • ${cTurns} turns`;
-    $('t-claude').innerHTML = `$${cCost.toFixed(2)}<span class="ms"> est</span>`;
-    $('row-claude').style.setProperty('--c', cPct > 80 ? '#ff2a1f' : cPct > 50 ? '#ffd400' : '#25f2b4');
-    $('b-claude').style.width = Math.max(cRuns > 0 ? 5 : 0, cPct).toFixed(1) + '%';
-    $('k-claude').innerHTML = `${cRuns} <small>/ 20 session runs</small>`;
+    const lim = u.claude_limits;
+    let cPct;
+    if (lim && lim.session_pct != null) {
+      const sPct = Math.max(0, Math.min(100, Number(lim.session_pct)));
+      const wPct = lim.week_pct != null ? Number(lim.week_pct) : null;
+      cPct = sPct;
+      const parts = [];
+      if (lim.session_window) parts.push(lim.session_window);
+      if (lim.session_reset) parts.push(`resets ${lim.session_reset}`);
+      if (parts.length === 0) parts.push(`${cRuns} runs`);
+      $('claude-sub').textContent = parts.join(' • ');
+      $('t-claude').innerHTML = `${sPct}%<span class="ms"> 5h</span>`;
+      $('row-claude').style.setProperty('--c', sPct > 80 ? '#ff2a1f' : sPct > 50 ? '#ffd400' : '#25f2b4');
+      $('b-claude').style.width = Math.max(sPct > 0 ? 4 : 0, sPct).toFixed(1) + '%';
+      $('k-claude').innerHTML = `5h ${sPct}% • 7d ${wPct != null ? wPct + '%' : '?'} <small>click to refresh</small>`;
+    } else {
+      cPct = Math.min(100, (cRuns / 20) * 100);
+      $('claude-sub').textContent = (lim && lim.error) ? `${cRuns} runs • /usage err` : `${cRuns} runs • ${cTurns} turns`;
+      $('t-claude').innerHTML = `$${cCost.toFixed(2)}<span class="ms"> est</span>`;
+      $('row-claude').style.setProperty('--c', cPct > 80 ? '#ff2a1f' : cPct > 50 ? '#ffd400' : '#25f2b4');
+      $('b-claude').style.width = Math.max(cRuns > 0 ? 5 : 0, cPct).toFixed(1) + '%';
+      $('k-claude').innerHTML = `${cRuns} <small>/ 20 session runs</small>`;
+    }
     worstPct = Math.max(worstPct, cPct);
 
     const aRuns = u.agy_runs || 0;
@@ -2450,7 +2467,15 @@ async function pollDiagnostics() {
         { pid: 3712, name: 'chrome.exe', cpu_pct: 1.9, ram_mb: 412, is_magi: false },
         { pid: 47504, name: 'magi-app.exe', cpu_pct: 0.7, ram_mb: 98, is_magi: true },
       ],
-      usage: { claude_runs: 3, claude_turns: 19, claude_cost_usd: 0.48, agy_runs: 0, agy_turns: 0, agy_available: false },
+      usage: {
+        claude_runs: 3,
+        claude_turns: 19,
+        claude_cost_usd: 0.48,
+        claude_limits: { session_pct: 45, session_window: '2h 22m of 5h', session_reset: 'Dec 29, 9:50pm', week_pct: 7, week_reset: 'Jan 5, 2027, 7am', updated_at: '19:15:00', error: null },
+        agy_runs: 0,
+        agy_turns: 0,
+        agy_available: false,
+      },
     });
     return;
   }
@@ -2662,6 +2687,20 @@ async function planWithBalthasar() {
     setBalthasarBusy(false);
   }
 }
+
+$('row-claude').addEventListener('click', async () => {
+  if (!window.MAGI_BRIDGE.isTauri) {
+    pollDiagnostics();
+    return;
+  }
+  $('claude-sub').textContent = 'refreshing /usage…';
+  try {
+    await window.MAGI_BRIDGE.invoke('refresh_claude_usage');
+    await pollDiagnostics();
+  } catch (err) {
+    termLog('CLAUDE', 'USAGE', 'refresh_claude_usage failed: ' + err, 'err');
+  }
+});
 
 $('btn-b-send').addEventListener('click', sendToBalthasar);
 $('btn-b-plan').addEventListener('click', planWithBalthasar);

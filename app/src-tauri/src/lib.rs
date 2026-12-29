@@ -20,11 +20,23 @@ use tokio::sync::{oneshot, Mutex};
 
 const DEFAULT_TIMEOUT_SECS: u64 = 600;
 
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct ClaudeLimitSnapshot {
+    pub session_pct: Option<u32>,
+    pub session_window: Option<String>,
+    pub session_reset: Option<String>,
+    pub week_pct: Option<u32>,
+    pub week_reset: Option<String>,
+    pub updated_at: Option<String>,
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct UsageStats {
     pub claude_runs: u32,
     pub claude_turns: u64,
     pub claude_cost_usd: f64,
+    pub claude_limits: Option<ClaudeLimitSnapshot>,
     pub agy_runs: u32,
     pub agy_turns: u64,
     pub agy_available: bool,
@@ -36,11 +48,133 @@ impl Default for UsageStats {
             claude_runs: 0,
             claude_turns: 0,
             claude_cost_usd: 0.0,
+            claude_limits: None,
             agy_runs: 0,
             agy_turns: 0,
             agy_available: AntigravityRunner::new().available(),
         }
     }
+}
+
+fn parse_pct_and_reset(line: &str) -> (Option<u32>, Option<String>) {
+    let pct = line.find("% used").and_then(|idx| {
+        let prefix = line[..idx].trim_end();
+        let digits: String = prefix
+            .chars()
+            .rev()
+            .take_while(|c| c.is_ascii_digit())
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
+        digits.parse::<u32>().ok()
+    });
+    let reset = line.find("resets ").map(|idx| {
+        let mut s = line[idx + "resets ".len()..].trim().to_string();
+        if let Some(paren) = s.rfind(" (") {
+            if s.ends_with(')') {
+                s.truncate(paren);
+            }
+        }
+        s.trim().to_string()
+    });
+    (pct, reset.filter(|s| !s.is_empty()))
+}
+
+fn now_epoch_s() -> String {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs().to_string())
+        .unwrap_or_else(|_| "0".to_string())
+}
+
+fn parse_session_window(line: &str) -> Option<String> {
+    let after_used = line.split_once("% used")?.1;
+    let before_resets = after_used.split_once("resets ").map(|(a, _)| a).unwrap_or(after_used);
+    let cleaned = before_resets
+        .trim()
+        .trim_matches(|c: char| c == '·' || c == '|' || c == '-' || c.is_whitespace());
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned.to_string())
+    }
+}
+
+fn parse_claude_usage(raw: &str) -> ClaudeLimitSnapshot {
+    let mut snap = ClaudeLimitSnapshot::default();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("Current session:") {
+            let (pct, reset) = parse_pct_and_reset(trimmed);
+            snap.session_pct = pct;
+            snap.session_window = parse_session_window(trimmed);
+            snap.session_reset = reset;
+        } else if trimmed.starts_with("Current week") {
+            let (pct, reset) = parse_pct_and_reset(trimmed);
+            snap.week_pct = pct;
+            snap.week_reset = reset;
+        }
+    }
+    snap.updated_at = Some(now_epoch_s());
+    if snap.session_pct.is_none() && snap.week_pct.is_none() {
+        let first = raw
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("no usage output");
+        snap.error = Some(first.chars().take(120).collect());
+    }
+    snap
+}
+
+async fn fetch_claude_limits() -> ClaudeLimitSnapshot {
+    let mut cmd = tokio::process::Command::new("claude");
+    cmd.args(["-p", "/usage", "--output-format", "text"])
+        .env_remove("CLAUDE_CODE_OAUTH_TOKEN")
+        .env_remove("ANTHROPIC_API_KEY")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
+
+    let out = match tokio::time::timeout(Duration::from_secs(25), cmd.output()).await {
+        Ok(Ok(o)) => o,
+        Ok(Err(e)) => {
+            return ClaudeLimitSnapshot {
+                updated_at: Some(now_epoch_s()),
+                error: Some(format!("claude /usage spawn failed: {e}")),
+                ..Default::default()
+            };
+        }
+        Err(_) => {
+            return ClaudeLimitSnapshot {
+                updated_at: Some(now_epoch_s()),
+                error: Some("claude /usage timed out".to_string()),
+                ..Default::default()
+            };
+        }
+    };
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let snap = parse_claude_usage(&stdout);
+    if snap.session_pct.is_some() || snap.week_pct.is_some() {
+        snap
+    } else if !stderr.trim().is_empty() {
+        parse_claude_usage(&stderr)
+    } else {
+        snap
+    }
+}
+
+fn spawn_claude_usage_refresh(usage: Arc<std::sync::Mutex<UsageStats>>) {
+    tauri::async_runtime::spawn(async move {
+        let snap = fetch_claude_limits().await;
+        if let Ok(mut g) = usage.lock() {
+            g.claude_limits = Some(snap);
+        }
+    });
 }
 
 #[derive(Clone)]
@@ -657,6 +791,9 @@ fn spawn_agent_task(
                     }),
                 );
             }
+        }
+        if agent_bg != "antigravity" {
+            spawn_claude_usage_refresh(Arc::clone(&usage));
         }
         if let Ok(mut g) = running_cleanup.lock() {
             g.remove(&task_id);
@@ -1645,6 +1782,18 @@ async fn run_task(
     }))
 }
 
+#[tauri::command]
+async fn refresh_claude_usage(state: State<'_, AppState>) -> Result<Value, String> {
+    let snap = fetch_claude_limits().await;
+    if let Ok(mut g) = state.usage.lock() {
+        g.claude_limits = Some(snap.clone());
+    }
+    Ok(json!({
+        "ok": snap.error.is_none(),
+        "claude_limits": snap,
+    }))
+}
+
 pub fn run() {
     let state = AppState::from_env().expect("failed to initialize MAGI app state");
     tauri::Builder::default()
@@ -1660,6 +1809,16 @@ pub fn run() {
                     Arc::clone(&st.graph_busy),
                 );
             }
+            let usage_bg = Arc::clone(&st.usage);
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    let snap = fetch_claude_limits().await;
+                    if let Ok(mut g) = usage_bg.lock() {
+                        g.claude_limits = Some(snap);
+                    }
+                    tokio::time::sleep(Duration::from_secs(180)).await;
+                }
+            });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -1673,6 +1832,7 @@ pub fn run() {
             send_user_message,
             set_power_mode,
             get_diagnostics,
+            refresh_claude_usage,
             list_ollama_models,
             set_ollama_model,
             read_magi_md,
@@ -1718,6 +1878,23 @@ mod tests {
         assert!(traversed.is_none(), "path traversal must be blocked");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_claude_usage_extracts_session_and_week() {
+        let sample = "\
+You are currently using your subscription to power your Claude Code usage
+
+Current session: 45% used · 2h 22m of 5h · resets Dec 29, 9:50pm (Asia/Singapore)
+Current week (all models): 7% used · day 1 of 7 · resets Jan 5, 2027, 7am (Asia/Singapore)
+";
+        let snap = parse_claude_usage(sample);
+        assert_eq!(snap.session_pct, Some(45));
+        assert_eq!(snap.session_window.as_deref(), Some("2h 22m of 5h"));
+        assert_eq!(snap.session_reset.as_deref(), Some("Dec 29, 9:50pm"));
+        assert_eq!(snap.week_pct, Some(7));
+        assert_eq!(snap.week_reset.as_deref(), Some("Jan 5, 2027, 7am"));
+        assert!(snap.error.is_none());
     }
 
     #[test]
