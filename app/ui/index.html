@@ -1303,6 +1303,12 @@
     font-size: 11px;
   }
 
+  #d-log > div {
+    white-space: pre-wrap;
+    word-break: break-word;
+    margin-bottom: 4px;
+  }
+
   #d-log .warn { color: var(--yellow); }
   #d-log .err { color: var(--red); }
   #d-log .you { color: var(--mint); }
@@ -2145,7 +2151,39 @@ function sendChat() {
     const el = drawerTarget.ref;
     el.hint = val;
     el.say('you: ' + val, 'you');
-    if (window.MAGI_BRIDGE.isTauri && el.taskId != null) {
+    if (el.isBalthasarTree) {
+      el.treeHistory = Array.isArray(el.treeHistory) ? el.treeHistory : [];
+      el.treeHistory.push({ role: 'user', content: val });
+      if (window.MAGI_BRIDGE.isTauri) {
+        window.MAGI_BRIDGE.invoke('local_chat', { messages: el.treeHistory })
+          .then(res => {
+            const provider = (res && res.provider) ? res.provider.toUpperCase() : 'LOCAL';
+            const reply = (res && res.reply) ? res.reply : '(empty reply)';
+            el.treeHistory.push({ role: 'assistant', content: reply });
+            el.logs.push({ ts: ts(), msg: `[${provider}] ${reply}`, lvl: '' });
+            termLog('BALTHASAR • 1', provider, reply.replace(/\s+/g, ' ').slice(0, 140), 'ok');
+            if (drawerTarget && drawerTarget.kind === 'tree' && drawerTarget.ref === el) {
+              refreshDrawer();
+            }
+          })
+          .catch(err => {
+            el.logs.push({ ts: ts(), msg: `[ERROR] ${err}`, lvl: 'err' });
+            termLog('BALTHASAR • 1', 'ERR', String(err), 'err');
+            if (drawerTarget && drawerTarget.kind === 'tree' && drawerTarget.ref === el) {
+              refreshDrawer();
+            }
+          });
+      } else {
+        setTimeout(() => {
+          const reply = `Demo tree reply: got "${val}".`;
+          el.treeHistory.push({ role: 'assistant', content: reply });
+          el.logs.push({ ts: ts(), msg: `[DEMO] ${reply}`, lvl: '' });
+          if (drawerTarget && drawerTarget.kind === 'tree' && drawerTarget.ref === el) {
+            refreshDrawer();
+          }
+        }, 450);
+      }
+    } else if (window.MAGI_BRIDGE.isTauri && el.taskId != null) {
       const toAgent = (el.taskData && el.taskData.owner_agent) ? el.taskData.owner_agent : 'claude';
       window.MAGI_BRIDGE.invoke('send_user_message', { toAgent, message: val, taskId: el.taskId })
         .catch(err => termLog('MAGI', 'IPC', 'send_user_message failed: ' + err, 'err'));
@@ -2432,6 +2470,9 @@ function startBalthasarTree(mode, goal) {
   const shortTitle = goal.split('\n')[0].slice(0, 28) || 'local request';
   const tree = makeTree(shortTitle, 'BALTHASAR • 1', stages, 'root');
   tree.classList.add('balthasar-live-tree');
+  tree.isBalthasarTree = true;
+  tree.pending = null;
+  tree.treeHistory = [{ role: 'user', content: goal }];
   const setSt = (i, cls, label, w) => {
     const st = tree.stage(i);
     if (!st) return;
@@ -2445,8 +2486,8 @@ function startBalthasarTree(mode, goal) {
   };
   setSt(0, 'done ping', 'SYNC', '100%');
   setSt(1, 'active', 'RUN', '55%');
+  tree.say(`you: ${goal}`, 'you');
   if (mode === 'plan') tree.say(`planning goal: ${shortTitle}`);
-  else tree.say(`intake: ${shortTitle}`);
 
   const wrap = document.createElement('div');
   wrap.className = 'run-wrap balthasar-live-wrap';
@@ -2457,8 +2498,18 @@ function startBalthasarTree(mode, goal) {
   // Remove previous balthasar-live-wrap so canvas stays clean
   canvas.querySelectorAll('.balthasar-live-wrap').forEach(n => n.remove());
   canvas.prepend(wrap);
+  openDrawerForTree(tree);
 
   return {
+    tree,
+    reply(providerLabel, replyText, lvl = '') {
+      if (lvl !== 'err') {
+        tree.treeHistory.push({ role: 'assistant', content: replyText });
+      }
+      tree.logs.push({ ts: ts(), msg: `[${providerLabel}] ${replyText}`, lvl });
+      termLog('BALTHASAR • 1', providerLabel, replyText.replace(/\s+/g, ' ').slice(0, 140), lvl === 'err' ? 'err' : 'ok');
+      openDrawerForTree(tree);
+    },
     finishOk(providerLabel) {
       setSt(1, 'done ping', 'SYNC', '100%');
       if (mode === 'plan') {
@@ -2529,27 +2580,28 @@ async function sendToBalthasar() {
   termLog('USER', '-> BALTHASAR-1', text, 'you');
   renderMagi();
 
+  const bTree = startBalthasarTree('chat', text);
+  appendBalthasarMsg('sys', 'ROUTED', `Opened tree "${text.split('\n')[0].slice(0, 28)}" — replies stay in the tree chat.`);
+
   if (!window.MAGI_BRIDGE.isTauri) {
     const reply = `Demo reply: got "${text}". Click "Plan & Delegate" to spawn a simulated delegation tree.`;
     BALTHASAR_HISTORY.push({ role: 'assistant', content: reply });
-    appendBalthasarMsg('', 'BALTHASAR • 1 (DEMO)', reply);
+    bTree.finishOk('DEMO');
+    bTree.reply('DEMO', reply);
     return;
   }
 
   setBalthasarBusy(true);
-  const bTree = startBalthasarTree('chat', text);
   try {
-    const res = await window.MAGI_BRIDGE.invoke('local_chat', { messages: BALTHASAR_HISTORY });
+    const res = await window.MAGI_BRIDGE.invoke('local_chat', { messages: bTree.tree.treeHistory });
     const provider = (res && res.provider) ? res.provider.toUpperCase() : 'LOCAL';
     const reply = (res && res.reply) ? res.reply : '(empty reply)';
     BALTHASAR_HISTORY.push({ role: 'assistant', content: reply });
-    appendBalthasarMsg('', `BALTHASAR • 1 (${provider})`, reply);
-    termLog('BALTHASAR • 1', provider, reply.replace(/\s+/g, ' ').slice(0, 140), 'ok');
     bTree.finishOk(provider);
+    bTree.reply(provider, reply);
   } catch (err) {
-    appendBalthasarMsg('err', 'BALTHASAR • 1 ERROR', String(err));
-    termLog('BALTHASAR • 1', 'ERR', String(err), 'err');
     bTree.finishFail(String(err));
+    bTree.reply('ERROR', String(err), 'err');
   } finally {
     setBalthasarBusy(false);
   }
@@ -2585,14 +2637,13 @@ async function planWithBalthasar() {
     const res = await window.MAGI_BRIDGE.invoke('plan_goal', { goal });
     const provider = (res && res.provider) ? res.provider.toUpperCase() : 'LOCAL';
     if (res && res.chat_only) {
-      appendBalthasarMsg('sys', `BALTHASAR • 1 (${provider})`, 'No subagents needed — replying directly.');
+      appendBalthasarMsg('sys', `BALTHASAR • 1 (${provider})`, 'No subagents needed — replied in tree.');
       bTree.finishOk(provider);
       BALTHASAR_HISTORY.push({ role: 'user', content: goal });
-      appendBalthasarMsg('user', 'YOU', goal);
-      const chatRes = await window.MAGI_BRIDGE.invoke('local_chat', { messages: BALTHASAR_HISTORY });
+      const chatRes = await window.MAGI_BRIDGE.invoke('local_chat', { messages: bTree.tree.treeHistory });
       const reply = (chatRes && chatRes.reply) ? chatRes.reply : '(empty reply)';
       BALTHASAR_HISTORY.push({ role: 'assistant', content: reply });
-      appendBalthasarMsg('', `BALTHASAR • 1 (${provider})`, reply);
+      bTree.reply(provider, reply);
       return;
     }
     const count = (res && Array.isArray(res.subtasks)) ? res.subtasks.length : 0;

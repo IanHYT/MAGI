@@ -1247,6 +1247,159 @@ async fn index_codegraph(app: AppHandle, state: State<'_, AppState>) -> Result<V
     }))
 }
 
+const SKIP_DIRS: &[&str] = &[
+    ".git",
+    "node_modules",
+    "target",
+    ".venv",
+    "venv",
+    "dist",
+    "build",
+    "__pycache__",
+    ".next",
+    ".codegraph",
+];
+
+fn collect_repo_files(repo: &Path, max_files: usize) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    let mut stack: Vec<(PathBuf, usize)> = vec![(repo.to_path_buf(), 0)];
+    while let Some((dir, depth)) = stack.pop() {
+        if files.len() >= max_files || depth > 4 {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut subdirs = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                if !SKIP_DIRS.iter().any(|skip| *skip == name_str) {
+                    subdirs.push(path);
+                }
+            } else if ft.is_file() {
+                if let Ok(rel) = path.strip_prefix(repo) {
+                    files.push(rel.to_path_buf());
+                    if files.len() >= max_files {
+                        break;
+                    }
+                }
+            }
+        }
+        subdirs.sort();
+        for sub in subdirs.into_iter().rev() {
+            stack.push((sub, depth + 1));
+        }
+    }
+    files.sort();
+    files
+}
+
+fn read_text_file_safe(repo: &Path, rel: &Path, max_chars: usize) -> Option<String> {
+    let canon_repo = std::fs::canonicalize(repo).ok()?;
+    let canon_file = std::fs::canonicalize(repo.join(rel)).ok()?;
+    if !canon_file.starts_with(&canon_repo) {
+        return None;
+    }
+    let meta = std::fs::metadata(&canon_file).ok()?;
+    if !meta.is_file() || meta.len() > 64 * 1024 {
+        return None;
+    }
+    let bytes = std::fs::read(&canon_file).ok()?;
+    if bytes.iter().take(4096).any(|b| *b == 0) {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    let mut out: String = text.chars().take(max_chars).collect();
+    if text.chars().count() > max_chars {
+        out.push_str("\n... [truncated]");
+    }
+    Some(out)
+}
+
+fn build_repo_context_for_chat(repo: &Path, messages: &[magi_runners::ChatMessage]) -> String {
+    let rel_files = collect_repo_files(repo, 150);
+    let has_codegraph = repo.join(".codegraph").exists();
+
+    let mut out = format!(
+        "\n\nRepo snapshot ({} files shown, .codegraph: {}):",
+        rel_files.len().min(120),
+        if has_codegraph { "present" } else { "missing" }
+    );
+    if rel_files.is_empty() {
+        out.push_str("\n(no files found in active repo)");
+        return out;
+    }
+    for rel in rel_files.iter().take(120) {
+        out.push_str("\n- ");
+        out.push_str(&rel.to_string_lossy().replace('\\', "/"));
+    }
+
+    let query = messages
+        .iter()
+        .rev()
+        .filter(|m| m.role == "user")
+        .take(2)
+        .map(|m| m.content.to_lowercase())
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let wants_overview = [
+        "file", "folder", "repo", "project", "content", "what's in", "whats in",
+        "what is in", "list", "structure", "overview", "show me", "read", "check",
+    ]
+    .iter()
+    .any(|kw| query.contains(kw));
+
+    let mut selected: Vec<PathBuf> = Vec::new();
+    for rel in &rel_files {
+        let rel_norm = rel.to_string_lossy().replace('\\', "/").to_lowercase();
+        let base = rel
+            .file_name()
+            .map(|n| n.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        let exact_match = query.contains(&rel_norm);
+        let base_match = base.len() >= 3 && query.contains(&base);
+        let readme_match = wants_overview && base.starts_with("readme");
+        if exact_match || base_match || readme_match {
+            selected.push(rel.clone());
+        }
+    }
+
+    if selected.is_empty() && wants_overview && rel_files.len() <= 6 {
+        selected = rel_files.clone();
+    }
+
+    let mut total_chars = 0usize;
+    let max_total = 12_000usize;
+    let per_file = 4_000usize;
+    let mut attached = Vec::new();
+    for rel in selected {
+        if total_chars >= max_total {
+            break;
+        }
+        let budget = per_file.min(max_total - total_chars);
+        if let Some(content) = read_text_file_safe(repo, &rel, budget) {
+            total_chars += content.chars().count();
+            let label = rel.to_string_lossy().replace('\\', "/");
+            attached.push(format!("--- {} ---\n{}", label, content.trim_end()));
+        }
+    }
+    if !attached.is_empty() {
+        out.push_str("\n\nFile contents:\n");
+        out.push_str(&attached.join("\n\n"));
+    }
+    out
+}
+
 #[tauri::command]
 async fn local_chat(
     state: State<'_, AppState>,
@@ -1276,23 +1429,26 @@ async fn local_chat(
     let magi_ctx: String = std::fs::read_to_string(repo.join("MAGI.md"))
         .unwrap_or_default()
         .chars()
-        .take(3000)
+        .take(2000)
         .collect();
     let magi_block = if magi_ctx.trim().is_empty() {
         String::new()
     } else {
         format!("\n\nRepo context (MAGI.md):\n{}", magi_ctx.trim())
     };
+    let repo_block = build_repo_context_for_chat(&repo, &messages);
     let system = format!(
-        "You are BALTHASAR-1, the read-only coordinator chat for the MAGI multi-agent harness. \
-        Report exact task statuses from Live state concisely. \
-        Do NOT ask 'want me to start subtask X?' — you cannot start tasks from plain chat; \
-        tell the user to click a task tree to approve/run it or use 'Plan & Delegate' to dispatch new work.\n\
-        Live state — Active repo: {} | Power mode: {} | Current tasks: {}{}",
+        "You are BALTHASAR-1, the coordinator and repo-inspection chat for the MAGI multi-agent harness. \
+        You CAN view the active repo's file list and file contents provided in Repo snapshot / File contents below — never claim you cannot view or read files. \
+        Report exact file names, contents, and task statuses concisely from the provided data. \
+        If the user asks about a file whose contents are not attached below, tell them the exact path from the file list to ask for. \
+        You cannot edit files or start subagents directly from plain chat; tell the user to click a task tree to approve/run it or use 'Plan & Delegate' for changes.\n\
+        Live state — Active repo: {} | Power mode: {} | Current tasks: {}{}{}",
         repo.to_string_lossy(),
         power_mode,
         task_lines,
-        magi_block
+        magi_block,
+        repo_block
     );
     let router = BackupPowerRouter::new(Some(resolve_providers(&repo, &store)));
     let (provider, reply) = router
@@ -1530,4 +1686,55 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn msg(role: &str, content: &str) -> magi_runners::ChatMessage {
+        magi_runners::ChatMessage {
+            role: role.to_string(),
+            content: content.to_string(),
+        }
+    }
+
+    #[test]
+    fn repo_context_lists_and_reads_small_repo_and_skips_git_and_binary() {
+        let dir = std::env::temp_dir().join(format!("magi_ctx_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        std::fs::write(dir.join(".git/HEAD"), "ref: refs/heads/main").unwrap();
+        std::fs::write(dir.join("snake.py"), "print('hi')").unwrap();
+        std::fs::write(dir.join("img.bin"), [0u8, 1, 2, 3]).unwrap();
+
+        let ctx = build_repo_context_for_chat(&dir, &[msg("user", "what files are in this repo?")]);
+        assert!(ctx.contains("snake.py"), "expected snake.py in: {ctx}");
+        assert!(ctx.contains("print('hi')"), "expected snake.py contents in: {ctx}");
+        assert!(!ctx.contains(".git/HEAD"), "should skip .git: {ctx}");
+        assert!(!ctx.contains("--- img.bin ---"), "should skip binary: {ctx}");
+
+        let traversed = read_text_file_safe(&dir, Path::new("../outside.txt"), 100);
+        assert!(traversed.is_none(), "path traversal must be blocked");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repo_context_attaches_explicitly_named_file_in_larger_repo() {
+        let dir = std::env::temp_dir().join(format!("magi_ctx_big_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        for i in 0..8 {
+            std::fs::write(dir.join(format!("file_{i}.txt")), format!("content {i}")).unwrap();
+        }
+        std::fs::write(dir.join("src/app.js"), "console.log('ok')").unwrap();
+
+        let ctx = build_repo_context_for_chat(&dir, &[msg("user", "check src/app.js")]);
+        assert!(ctx.contains("src/app.js"), "expected path in listing: {ctx}");
+        assert!(ctx.contains("console.log('ok')"), "expected named file content: {ctx}");
+        assert!(!ctx.contains("content 3"), "should not attach unmentioned file: {ctx}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
