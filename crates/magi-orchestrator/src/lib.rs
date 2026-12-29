@@ -1,0 +1,823 @@
+//! Runs one task end to end: claim -> worktree -> agent -> (human decisions) -> review -> human-approved merge.
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::process::Output;
+use std::sync::Arc;
+use std::time::Duration;
+
+use magi_core::db::{Store, Task};
+use magi_core::CoreError;
+use magi_git::{strip_win_verbatim, GitError, WorktreeManager};
+use magi_runners::{
+    hit_limit, load_providers, mcp_servers_json, BackupPowerError, BackupPowerRouter, OnEvent,
+    Runner, RunnerError,
+};
+use serde_json::Value;
+use tokio::process::Command;
+
+pub const MAX_ROUNDS: usize = 5;
+
+pub type SayFn = Arc<dyn Fn(&str, &str) + Send + Sync>;
+pub type AskFn = Arc<dyn Fn(String) -> Pin<Box<dyn Future<Output = String> + Send>> + Send + Sync>;
+
+#[derive(Debug, thiserror::Error)]
+pub enum OrchestratorError {
+    #[error("core error: {0}")]
+    Core(#[from] CoreError),
+    #[error("git error: {0}")]
+    Git(#[from] GitError),
+    #[error("runner error: {0}")]
+    Runner(#[from] RunnerError),
+    #[error("backup power error: {0}")]
+    BackupPower(#[from] BackupPowerError),
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("json error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("{0}")]
+    Locked(String),
+    #[error("{0}")]
+    Message(String),
+}
+
+pub struct Orchestrator {
+    repo: PathBuf,
+    db_path: PathBuf,
+    mcp_exe: PathBuf,
+    runners: HashMap<String, Arc<dyn Runner>>,
+    say: SayFn,
+    ask: AskFn,
+    timeout: Duration,
+    test_cmd: Option<String>,
+    store: Store,
+    wt: WorktreeManager,
+}
+
+impl Orchestrator {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        repo: PathBuf,
+        db_path: PathBuf,
+        mcp_exe: PathBuf,
+        runners: HashMap<String, Arc<dyn Runner>>,
+        say: SayFn,
+        ask: AskFn,
+        timeout: Duration,
+        test_cmd: Option<String>,
+    ) -> Result<Self, OrchestratorError> {
+        if let Some(parent) = db_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let store = Store::open(&db_path)?;
+        let wt = WorktreeManager::new(&repo, None);
+        let resolved_repo = wt.repo.clone();
+        let resolved_db = std::fs::canonicalize(&db_path)
+            .map(|p| strip_win_verbatim(&p))
+            .unwrap_or(db_path);
+
+        Ok(Self {
+            repo: resolved_repo,
+            db_path: resolved_db,
+            mcp_exe,
+            runners,
+            say,
+            ask,
+            timeout,
+            test_cmd,
+            store,
+            wt,
+        })
+    }
+
+    pub fn store(&self) -> &Store {
+        &self.store
+    }
+
+    pub fn worktree_manager(&self) -> &WorktreeManager {
+        &self.wt
+    }
+
+    pub async fn start(&self) -> Result<(), OrchestratorError> {
+        self.store.init()?;
+        for p in self.wt.prune_stale().await? {
+            (self.say)("warn", &format!("removed stale worktree dir {}", p.display()));
+        }
+        Ok(())
+    }
+
+    pub async fn run_task(&self, task_id: i64, agent: &str) -> Result<Task, OrchestratorError> {
+        if (agent == "claude" || agent == "antigravity")
+            && self.store.get_power_mode()? == "low_power"
+        {
+            return Err(OrchestratorError::Locked(
+                "LOW POWER MODE active: paid runners (claude, antigravity) are locked. \
+                 Run 'harness power normal' to unlock."
+                    .to_string(),
+            ));
+        }
+
+        let runner = self
+            .runners
+            .get(agent)
+            .ok_or_else(|| OrchestratorError::Message(format!("unknown agent runner: {agent}")))?
+            .clone();
+
+        let claimed = self.store.claim_task(task_id, agent)?;
+        if claimed.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+            let err = claimed
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("failed to claim task");
+            return Err(OrchestratorError::Message(err.to_string()));
+        }
+        let claimed_task: Task = match claimed.get("task") {
+            Some(v) if !v.is_null() => serde_json::from_value(v.clone())?,
+            _ => self
+                .store
+                .get_task(task_id)?
+                .ok_or_else(|| OrchestratorError::Message(format!("task #{task_id} not found")))?,
+        };
+
+        let wt = self.wt.create(agent, task_id, "HEAD").await?;
+        (self.say)(
+            "info",
+            &format!(
+                "task #{task_id} claimed by {agent}; worktree {} on {}",
+                wt.path.display(),
+                wt.branch
+            ),
+        );
+
+        let cfg = self
+            .repo
+            .join(".harness")
+            .join("mcp")
+            .join(format!("{agent}-{task_id}.json"));
+        if let Some(parent) = cfg.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        let mcp_json = serde_json::to_string(&mcp_servers_json(&self.mcp_exe, &self.db_path))?;
+        tokio::fs::write(&cfg, mcp_json).await?;
+
+        let max_turns = self.store.limits().max_turns;
+        let mut prompt = build_task_prompt(
+            agent,
+            task_id,
+            &claimed_task.title,
+            &claimed_task.description,
+            &wt.branch,
+            max_turns,
+        );
+
+        let say_ev = Arc::clone(&self.say);
+        let agent_label = agent.to_string();
+        let use_claude_describe = agent == "claude";
+        let on_event: OnEvent = Arc::new(move |ev: &Value| {
+            let line = if use_claude_describe {
+                magi_runners::claude::describe(ev)
+            } else {
+                None
+            };
+            if let Some(line) = line {
+                (say_ev)("agent", &format!("{agent_label}> {line}"));
+            }
+        });
+
+        let mut session: Option<String> = None;
+        let mut finished_loop = false;
+
+        for _round_no in 0..MAX_ROUNDS {
+            let res = runner
+                .run(
+                    &prompt,
+                    &wt.path,
+                    &cfg,
+                    Arc::clone(&on_event),
+                    session.as_deref(),
+                    self.timeout,
+                )
+                .await?;
+            session = res.session_id.clone().or(session);
+
+            let mut task = self
+                .store
+                .get_task(task_id)?
+                .ok_or_else(|| OrchestratorError::Message(format!("task #{task_id} not found")))?;
+
+            if !res.ok && hit_limit(&res) {
+                self.store.set_power_mode("low_power")?;
+                (self.say)(
+                    "warn",
+                    &format!(
+                        "ROUTING TO BACKUP POWER: {agent} hit quota/rate limit — switched to low_power mode"
+                    ),
+                );
+                if task.status == "in_progress" {
+                    self.store.block_task(
+                        task_id,
+                        agent,
+                        &format!("{agent} hit limit; routed to backup power"),
+                    )?;
+                }
+                finished_loop = true;
+                break;
+            }
+
+            if task.status == "in_progress" {
+                let why = if res.timed_out {
+                    "timed out".to_string()
+                } else {
+                    let code = res
+                        .returncode
+                        .map(|c| c.to_string())
+                        .unwrap_or_else(|| "None".to_string());
+                    let tail = tail_chars(&res.stderr, 300);
+                    format!("exited without finishing (code {code}) {tail}")
+                };
+                self.store.block_task(task_id, agent, &why)?;
+                task = self.store.get_task(task_id)?.ok_or_else(|| {
+                    OrchestratorError::Message(format!("task #{task_id} not found"))
+                })?;
+            }
+
+            if task.status == "done" || task.status == "cancelled" {
+                finished_loop = true;
+                break;
+            }
+
+            let (decision, note) = self.ask_decision(&task).await?;
+            let decided = self.store.decide(task_id, &decision, note.as_deref())?;
+            if decided.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+                let err = decided
+                    .get("error")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("failed to record decision");
+                return Err(OrchestratorError::Message(err.to_string()));
+            }
+            task = self
+                .store
+                .get_task(task_id)?
+                .ok_or_else(|| OrchestratorError::Message(format!("task #{task_id} not found")))?;
+            if task.status == "done" || task.status == "cancelled" {
+                finished_loop = true;
+                break;
+            }
+
+            prompt = match note {
+                Some(ref n) if !n.is_empty() => format!(
+                    "The user decided: {decision}. Note: {n} Call read_messages for details, then continue the task."
+                ),
+                _ => format!(
+                    "The user decided: {decision}. Call read_messages for details, then continue the task."
+                ),
+            };
+        }
+
+        if !finished_loop {
+            (self.say)(
+                "err",
+                &format!("task #{task_id}: stopped after {MAX_ROUNDS} rounds (circuit breaker)"),
+            );
+        }
+
+        let task = self
+            .store
+            .get_task(task_id)?
+            .ok_or_else(|| OrchestratorError::Message(format!("task #{task_id} not found")))?;
+        if task.status == "done" && task.branch_name.as_deref().is_some_and(|b| !b.is_empty()) {
+            self.review_and_merge(&task, agent).await?;
+        } else {
+            (self.say)(
+                "warn",
+                &format!(
+                    "task #{task_id} ended as {}; worktree kept at {}",
+                    task.status,
+                    wt.path.display()
+                ),
+            );
+        }
+
+        Ok(task)
+    }
+
+    pub async fn plan_goal(
+        &self,
+        goal: &str,
+    ) -> Result<(String, Task, Vec<Task>), OrchestratorError> {
+        let router = BackupPowerRouter::new(Some(load_providers(Some(&self.repo))));
+        let (provider_name, subtasks) = router.decompose(goal).await?;
+
+        let parent_res = self.store.create_task(
+            goal,
+            &format!("Decomposed by backup power ({provider_name})"),
+            None,
+        )?;
+        let parent = extract_created_task(&parent_res)?;
+        (self.say)(
+            "info",
+            &format!(
+                "created parent task #{} via {provider_name}: {goal}",
+                parent.id
+            ),
+        );
+
+        let mut children = Vec::with_capacity(subtasks.len());
+        for sub in subtasks {
+            let child_res =
+                self.store
+                    .create_task(&sub.title, &sub.description, Some(parent.id))?;
+            children.push(extract_created_task(&child_res)?);
+        }
+
+        Ok((provider_name, parent, children))
+    }
+
+    async fn ask_decision(&self, task: &Task) -> Result<(String, Option<String>), OrchestratorError> {
+        let options: Vec<String> = match task.pending_options.as_deref() {
+            Some(raw) if !raw.is_empty() => serde_json::from_str(raw)?,
+            _ => Vec::new(),
+        };
+        if options.is_empty() {
+            return Err(OrchestratorError::Message(format!(
+                "task #{} has no pending options",
+                task.id
+            )));
+        }
+
+        let level = if task.status == "needs_input" {
+            "warn"
+        } else {
+            "err"
+        };
+        let question = task.pending_question.as_deref().unwrap_or("");
+        (self.say)(
+            level,
+            &format!("task #{} is {}: {question}", task.id, task.status),
+        );
+
+        let prompt = format!("decision {options:?} [optional note after ':'] > ");
+        loop {
+            let raw = (self.ask)(prompt.clone()).await;
+            let trimmed = raw.trim();
+            let (decision, note) = match trimmed.split_once(':') {
+                Some((d, n)) => {
+                    let n_trimmed = n.trim();
+                    let note = (!n_trimmed.is_empty()).then(|| n_trimmed.to_string());
+                    (d.trim().to_string(), note)
+                }
+                None => (trimmed.to_string(), None),
+            };
+            if options.iter().any(|opt| opt == &decision) {
+                return Ok((decision, note));
+            }
+            (self.say)("warn", &format!("choose one of {options:?}"));
+        }
+    }
+
+    async fn review_and_merge(&self, task: &Task, agent: &str) -> Result<(), OrchestratorError> {
+        let branch = task.branch_name.as_deref().unwrap_or("");
+        let (stat, patch) = self.wt.diff(branch, "HEAD").await?;
+        let summary = task.summary.as_deref().unwrap_or("");
+        let stat_display = if stat.is_empty() {
+            "(no changes)"
+        } else {
+            stat.as_str()
+        };
+        (self.say)("info", &format!("review: {summary}\n{stat_display}"));
+
+        if patch.trim().is_empty() {
+            (self.say)("warn", "branch has no changes; nothing to merge");
+            return Ok(());
+        }
+
+        if let Some(ref test_cmd) = self.test_cmd {
+            let (dirname, _) = WorktreeManager::name(agent, task.id);
+            let wt_dir = self.wt.root.join(dirname);
+            let output = run_shell(test_cmd, &wt_dir).await?;
+            let code = output.status.code().unwrap_or(-1);
+            let mut combined = String::from_utf8_lossy(&output.stdout).into_owned();
+            let err = String::from_utf8_lossy(&output.stderr);
+            if !err.is_empty() {
+                if !combined.is_empty() && !combined.ends_with('\n') {
+                    combined.push('\n');
+                }
+                combined.push_str(&err);
+            }
+            let level = if output.status.success() {
+                "info"
+            } else {
+                "err"
+            };
+            (self.say)(
+                level,
+                &format!("tests ({test_cmd}) exit {code}\n{}", tail_chars(&combined, 800)),
+            );
+        }
+
+        let answer = (self.ask)(format!("merge {branch} into the current branch? [y/N] > ")).await;
+        if answer.trim().to_lowercase() != "y" {
+            (self.say)("warn", &format!("not merged. Branch {branch} kept."));
+            return Ok(());
+        }
+
+        let (ok, out) = self.wt.merge(branch).await?;
+        if ok {
+            self.wt.remove(agent, task.id, true).await?;
+            (self.say)("info", &format!("merged and cleaned up {branch}"));
+        } else {
+            (self.say)(
+                "err",
+                &format!(
+                    "merge conflict, aborted cleanly. Branch kept.\n{}",
+                    tail_chars(&out, 500)
+                ),
+            );
+        }
+        Ok(())
+    }
+}
+
+fn build_task_prompt(
+    agent: &str,
+    task_id: i64,
+    title: &str,
+    description: &str,
+    branch: &str,
+    max_turns: i64,
+) -> String {
+    format!(
+        "You are agent \"{agent}\" working on task #{task_id}: {title}\n\
+         \n\
+         {description}\n\
+         \n\
+         Rules:\n\
+         - Work ONLY inside the current directory (your private git worktree on branch {branch}). Never touch other paths.\n\
+         - Use the `harness` MCP tools. Always pass task_id={task_id} and agent_id=\"{agent}\".\n\
+         - Call post_update(stage=...) when you start each stage (plan, code, test). You have at most {max_turns} updates.\n\
+         - If you need approval or a decision from the human, call request_input and STOP.\n\
+         - If something fails and you cannot fix it, call block_task and STOP.\n\
+         - When finished: `git add -A && git commit -m \"<message>\"`, then call mark_done with branch_name=\"{branch}\" and a short summary.\n\
+         - If you get an error saying a cap was reached, stop immediately and wait for the user.\n"
+    )
+}
+
+fn extract_created_task(val: &Value) -> Result<Task, OrchestratorError> {
+    if val.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+        let err = val
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("failed to create task");
+        return Err(OrchestratorError::Message(err.to_string()));
+    }
+    let task_val = val
+        .get("task")
+        .ok_or_else(|| OrchestratorError::Message("missing task in store response".to_string()))?;
+    Ok(serde_json::from_value(task_val.clone())?)
+}
+
+fn tail_chars(s: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() <= max_chars {
+        s.to_string()
+    } else {
+        chars[chars.len() - max_chars..].iter().collect()
+    }
+}
+
+async fn run_shell(cmd: &str, cwd: &Path) -> Result<Output, std::io::Error> {
+    #[cfg(windows)]
+    {
+        Command::new("cmd")
+            .args(["/C", cmd])
+            .current_dir(cwd)
+            .output()
+            .await
+    }
+    #[cfg(not(windows))]
+    {
+        Command::new("sh")
+            .args(["-c", cmd])
+            .current_dir(cwd)
+            .output()
+            .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::VecDeque;
+    use std::process::Command as StdCommand;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+
+    use async_trait::async_trait;
+    use magi_runners::RunResult;
+    use tempfile::TempDir;
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = StdCommand::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .expect("git invocation failed");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    fn init_repo(dir: &Path) -> PathBuf {
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-b", "main"]);
+        git(&repo, &["config", "user.email", "t@t"]);
+        git(&repo, &["config", "user.name", "t"]);
+        std::fs::write(repo.join("README.md"), "base\n").unwrap();
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-m", "init"]);
+        repo
+    }
+
+    fn make_say_capture() -> (SayFn, Arc<Mutex<Vec<(String, String)>>>) {
+        let logs = Arc::new(Mutex::new(Vec::new()));
+        let logs_cb = Arc::clone(&logs);
+        let say: SayFn = Arc::new(move |level: &str, msg: &str| {
+            logs_cb
+                .lock()
+                .unwrap()
+                .push((level.to_string(), msg.to_string()));
+        });
+        (say, logs)
+    }
+
+    fn make_ask_answers(answers: Vec<&str>) -> AskFn {
+        let queue: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(
+            answers.into_iter().map(str::to_string).collect(),
+        ));
+        Arc::new(move |_prompt: String| {
+            let q = Arc::clone(&queue);
+            Box::pin(async move { q.lock().unwrap().pop_front().unwrap_or_default() })
+        })
+    }
+
+    type RunnerHandler =
+        dyn Fn(usize, &str, &Path, &Path, Option<&str>) -> Result<RunResult, RunnerError>
+            + Send
+            + Sync;
+
+    struct FakeRunner {
+        name: String,
+        calls: AtomicUsize,
+        handler: Arc<RunnerHandler>,
+    }
+
+    impl FakeRunner {
+        fn new<F>(name: &str, handler: F) -> Self
+        where
+            F: Fn(usize, &str, &Path, &Path, Option<&str>) -> Result<RunResult, RunnerError>
+                + Send
+                + Sync
+                + 'static,
+        {
+            Self {
+                name: name.to_string(),
+                calls: AtomicUsize::new(0),
+                handler: Arc::new(handler),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl Runner for FakeRunner {
+        fn name(&self) -> &str {
+            &self.name
+        }
+
+        async fn run(
+            &self,
+            prompt: &str,
+            cwd: &Path,
+            mcp_config: &Path,
+            _on_event: OnEvent,
+            resume: Option<&str>,
+            _timeout: Duration,
+        ) -> Result<RunResult, RunnerError> {
+            let idx = self.calls.fetch_add(1, Ordering::SeqCst);
+            (self.handler)(idx, prompt, cwd, mcp_config, resume)
+        }
+    }
+
+    #[tokio::test]
+    async fn test_orchestrator_gate_resume_and_merge() {
+        let dir = TempDir::new().unwrap();
+        let repo = init_repo(dir.path());
+        let db_path = repo.join(".harness").join("harness.db");
+        std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+
+        let store_for_runner = Store::open(&db_path).unwrap();
+        let agent = "claude";
+        let task_id_holder = Arc::new(Mutex::new(0_i64));
+        let task_id_runner = Arc::clone(&task_id_holder);
+
+        let fake = Arc::new(FakeRunner::new(agent, move |round, _prompt, cwd, mcp_cfg, resume| {
+            assert!(mcp_cfg.exists(), "mcp config file should exist");
+            let tid = *task_id_runner.lock().unwrap();
+            if round == 0 {
+                assert_eq!(resume, None);
+                let up = store_for_runner
+                    .post_update(tid, agent, "starting plan", Some("plan"))
+                    .unwrap();
+                assert_eq!(up["ok"], true);
+                let req = store_for_runner
+                    .request_input(tid, agent, "approve plan?", None)
+                    .unwrap();
+                assert_eq!(req["ok"], true);
+                Ok(RunResult {
+                    ok: true,
+                    session_id: Some("sess-1".to_string()),
+                    ..Default::default()
+                })
+            } else {
+                assert_eq!(resume, Some("sess-1"));
+                let msgs = store_for_runner.read_messages(agent).unwrap();
+                assert_eq!(msgs.len(), 1);
+                assert!(msgs[0].body.contains("approve"));
+                assert!(msgs[0].body.contains("looks good"));
+
+                std::fs::write(cwd.join("feature.py"), "def greet():\n    return 'hi'\n").unwrap();
+                git(cwd, &["add", "-A"]);
+                git(cwd, &["commit", "-m", "add feature.py"]);
+
+                let (_, branch) = WorktreeManager::name(agent, tid);
+                let done = store_for_runner
+                    .mark_done(tid, agent, &branch, "added feature.py")
+                    .unwrap();
+                assert_eq!(done["ok"], true);
+                Ok(RunResult {
+                    ok: true,
+                    session_id: Some("sess-1".to_string()),
+                    ..Default::default()
+                })
+            }
+        }));
+
+        let mut runners: HashMap<String, Arc<dyn Runner>> = HashMap::new();
+        runners.insert(agent.to_string(), fake);
+
+        let (say, _logs) = make_say_capture();
+        let ask = make_ask_answers(vec!["approve: looks good", "y"]);
+
+        let orch = Orchestrator::new(
+            repo.clone(),
+            db_path,
+            PathBuf::from("magi-mcp"),
+            runners,
+            say,
+            ask,
+            Duration::from_secs(60),
+            None,
+        )
+        .unwrap();
+        orch.start().await.unwrap();
+
+        let created = orch
+            .store()
+            .create_task("Add feature.py", "Implement greet", None)
+            .unwrap();
+        let task_id = created["task"]["id"].as_i64().unwrap();
+        *task_id_holder.lock().unwrap() = task_id;
+
+        let final_task = orch.run_task(task_id, agent).await.unwrap();
+        assert_eq!(final_task.status, "done");
+        assert!(repo.join("feature.py").exists(), "feature.py should be merged into main");
+        assert!(
+            orch.worktree_manager().list().await.unwrap().is_empty(),
+            "worktree should be cleaned up after merge"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_low_power_lockdown() {
+        let dir = TempDir::new().unwrap();
+        let repo = init_repo(dir.path());
+        let db_path = repo.join(".harness").join("harness.db");
+        std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+
+        let store_for_runner = Store::open(&db_path).unwrap();
+        let task_id_holder = Arc::new(Mutex::new(0_i64));
+        let task_id_runner = Arc::clone(&task_id_holder);
+
+        let fake = Arc::new(FakeRunner::new(
+            "claude",
+            move |_round, _prompt, _cwd, _mcp_cfg, _resume| {
+                let tid = *task_id_runner.lock().unwrap();
+                let done = store_for_runner
+                    .mark_done(tid, "claude", "", "completed without branch")
+                    .unwrap();
+                assert_eq!(done["ok"], true);
+                Ok(RunResult {
+                    ok: true,
+                    ..Default::default()
+                })
+            },
+        ));
+
+        let mut runners: HashMap<String, Arc<dyn Runner>> = HashMap::new();
+        runners.insert("claude".to_string(), fake);
+
+        let (say, _logs) = make_say_capture();
+        let ask = make_ask_answers(vec![]);
+
+        let orch = Orchestrator::new(
+            repo,
+            db_path,
+            PathBuf::from("magi-mcp"),
+            runners,
+            say,
+            ask,
+            Duration::from_secs(60),
+            None,
+        )
+        .unwrap();
+        orch.start().await.unwrap();
+
+        let created = orch.store().create_task("Locked task", "desc", None).unwrap();
+        let task_id = created["task"]["id"].as_i64().unwrap();
+        *task_id_holder.lock().unwrap() = task_id;
+
+        orch.store().set_power_mode("low_power").unwrap();
+        let err = orch.run_task(task_id, "claude").await.unwrap_err();
+        assert!(matches!(err, OrchestratorError::Locked(_)));
+        assert_eq!(
+            orch.store().get_task(task_id).unwrap().unwrap().status,
+            "open"
+        );
+
+        orch.store().set_power_mode("normal").unwrap();
+        let res = orch.run_task(task_id, "claude").await.unwrap();
+        assert_eq!(res.status, "done");
+    }
+
+    #[tokio::test]
+    async fn test_auto_failover_on_limit() {
+        let dir = TempDir::new().unwrap();
+        let repo = init_repo(dir.path());
+        let db_path = repo.join(".harness").join("harness.db");
+        std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+
+        let fake = Arc::new(FakeRunner::new(
+            "claude",
+            |_round, _prompt, _cwd, _mcp_cfg, _resume| {
+                Ok(RunResult {
+                    ok: false,
+                    stderr: "Error 429: rate limit exceeded".to_string(),
+                    returncode: Some(1),
+                    ..Default::default()
+                })
+            },
+        ));
+
+        let mut runners: HashMap<String, Arc<dyn Runner>> = HashMap::new();
+        runners.insert("claude".to_string(), fake);
+
+        let (say, logs) = make_say_capture();
+        let ask = make_ask_answers(vec![]);
+
+        let orch = Orchestrator::new(
+            repo,
+            db_path,
+            PathBuf::from("magi-mcp"),
+            runners,
+            say,
+            ask,
+            Duration::from_secs(60),
+            None,
+        )
+        .unwrap();
+        orch.start().await.unwrap();
+
+        let created = orch.store().create_task("Rate limited", "desc", None).unwrap();
+        let task_id = created["task"]["id"].as_i64().unwrap();
+
+        let final_task = orch.run_task(task_id, "claude").await.unwrap();
+        assert_eq!(final_task.status, "blocked");
+        assert_eq!(orch.store().get_power_mode().unwrap(), "low_power");
+
+        let logged = logs.lock().unwrap();
+        assert!(
+            logged
+                .iter()
+                .any(|(lvl, msg)| lvl == "warn" && msg.contains("ROUTING TO BACKUP POWER")),
+            "expected ROUTING TO BACKUP POWER warning in logs: {logged:?}"
+        );
+    }
+}

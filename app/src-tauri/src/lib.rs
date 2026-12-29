@@ -1,0 +1,1352 @@
+use std::collections::HashMap;
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
+
+use magi_core::db::{Store, USER};
+use magi_git::WorktreeManager;
+use magi_orchestrator::{AskFn, Orchestrator, SayFn};
+use magi_runners::{
+    claude_model_for_strength, gemini_model_for_strength, load_providers, AntigravityRunner,
+    BackupPowerRouter, ClaudeRunner, Provider, Runner,
+};
+use serde::Serialize;
+use serde_json::{json, Value};
+use sysinfo::System;
+use tauri::{AppHandle, Emitter, State};
+use tokio::sync::{oneshot, Mutex};
+
+const DEFAULT_TIMEOUT_SECS: u64 = 600;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UsageStats {
+    pub claude_runs: u32,
+    pub claude_turns: u64,
+    pub claude_cost_usd: f64,
+    pub agy_runs: u32,
+    pub agy_turns: u64,
+    pub agy_available: bool,
+}
+
+impl Default for UsageStats {
+    fn default() -> Self {
+        Self {
+            claude_runs: 0,
+            claude_turns: 0,
+            claude_cost_usd: 0.0,
+            agy_runs: 0,
+            agy_turns: 0,
+            agy_available: AntigravityRunner::new().available(),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct RepoCtx {
+    pub repo: PathBuf,
+    pub db_path: PathBuf,
+    pub store: Store,
+}
+
+pub struct AppState {
+    pub ctx: Arc<std::sync::Mutex<RepoCtx>>,
+    pub pending_ask: Arc<Mutex<HashMap<i64, oneshot::Sender<String>>>>,
+    pub running_tasks: Arc<std::sync::Mutex<HashMap<i64, tauri::async_runtime::JoinHandle<()>>>>,
+    pub sys: Arc<std::sync::Mutex<System>>,
+    pub http: reqwest::Client,
+    pub usage: Arc<std::sync::Mutex<UsageStats>>,
+}
+
+impl AppState {
+    fn from_env() -> Result<Self, String> {
+        let (repo, db_path) = resolve_paths()?;
+        let store = Store::open(&db_path).map_err(|e| format!("failed to open db: {e}"))?;
+        store
+            .init()
+            .map_err(|e| format!("failed to init db schema: {e}"))?;
+
+        let mut sys = System::new();
+        sys.refresh_cpu_usage();
+        sys.refresh_memory();
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_millis(1500))
+            .build()
+            .map_err(|e| format!("failed to init http client: {e}"))?;
+
+        Ok(Self {
+            ctx: Arc::new(std::sync::Mutex::new(RepoCtx {
+                repo,
+                db_path,
+                store,
+            })),
+            pending_ask: Arc::new(Mutex::new(HashMap::new())),
+            running_tasks: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            sys: Arc::new(std::sync::Mutex::new(sys)),
+            http,
+            usage: Arc::new(std::sync::Mutex::new(UsageStats::default())),
+        })
+    }
+
+    fn ctx_clone(&self) -> Result<(PathBuf, PathBuf, Store), String> {
+        let g = self
+            .ctx
+            .lock()
+            .map_err(|_| "repo context lock poisoned".to_string())?;
+        Ok((g.repo.clone(), g.db_path.clone(), g.store.clone()))
+    }
+}
+
+fn git_cmd(repo: &Path, args: &[&str]) -> Result<(), String> {
+    let mut cmd = std::process::Command::new("git");
+    cmd.args(args).current_dir(repo);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+    let out = cmd
+        .output()
+        .map_err(|e| format!("failed to run git {}: {e}", args.join(" ")))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("git {} failed: {}", args.join(" "), err.trim()));
+    }
+    Ok(())
+}
+
+fn resolve_paths() -> Result<(PathBuf, PathBuf), String> {
+    let repo = match std::env::var("HARNESS_REPO") {
+        Ok(val) if !val.trim().is_empty() => PathBuf::from(val),
+        _ => std::env::current_dir().map_err(|e| format!("failed to get cwd: {e}"))?,
+    };
+    let db_path = match std::env::var("HARNESS_DB") {
+        Ok(val) if !val.trim().is_empty() => PathBuf::from(val),
+        _ => repo.join(".harness").join("harness.db"),
+    };
+    if let Some(parent) = db_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create db directory {}: {e}", parent.display()))?;
+        }
+    }
+    Ok((repo, db_path))
+}
+
+fn resolve_mcp_exe() -> PathBuf {
+    let bin_name = if cfg!(windows) {
+        "magi-mcp.exe"
+    } else {
+        "magi-mcp"
+    };
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let candidate = dir.join(bin_name);
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    PathBuf::from("magi-mcp")
+}
+
+fn resolve_providers(repo: &Path, store: &Store) -> Vec<Provider> {
+    let mut providers = load_providers(Some(repo));
+    if let Ok(Some(model)) = store.get_meta("ollama_model") {
+        let model = model.trim();
+        if !model.is_empty() {
+            for p in &mut providers {
+                if p.name == "ollama" {
+                    p.model = model.to_string();
+                }
+            }
+        }
+    }
+    providers
+}
+
+fn usage_snapshot(usage: &Arc<std::sync::Mutex<UsageStats>>) -> UsageStats {
+    let mut snap = usage.lock().map(|g| g.clone()).unwrap_or_default();
+    snap.agy_available = AntigravityRunner::new().available();
+    snap
+}
+
+fn list_git_branches(repo: &Path) -> Vec<Value> {
+    let mut cmd = std::process::Command::new("git");
+    cmd.args([
+        "branch",
+        "--format=%(refname:short)|%(HEAD)|%(objectname:short)",
+    ])
+    .current_dir(repo);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+    let Ok(out) = cmd.output() else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let mut parts = trimmed.split('|');
+            let name = parts.next()?.trim().to_string();
+            let head = parts.next().unwrap_or("").trim() == "*";
+            let hash = parts.next().unwrap_or("").trim().to_string();
+            Some(json!({
+                "name": name,
+                "current": head,
+                "commit": hash,
+            }))
+        })
+        .collect()
+}
+
+fn state_snapshot(
+    repo: &Path,
+    store: &Store,
+    usage: &Arc<std::sync::Mutex<UsageStats>>,
+) -> Result<Value, String> {
+    let power_mode = store.get_power_mode().map_err(|e| e.to_string())?;
+    let tasks = store.list_tasks(None, None).map_err(|e| e.to_string())?;
+    let branches = list_git_branches(repo);
+    let providers = resolve_providers(repo, store);
+    let ollama_model = providers
+        .iter()
+        .find(|p| p.name == "ollama")
+        .map(|p| p.model.clone())
+        .unwrap_or_default();
+    let router = BackupPowerRouter::new(Some(providers));
+    let backup_providers: Vec<Value> = router
+        .available()
+        .into_iter()
+        .map(|(provider, configured, cooldown_secs)| {
+            json!({
+                "name": provider.name,
+                "base_url": provider.base_url,
+                "api_key_env": provider.api_key_env,
+                "model": provider.model,
+                "configured": configured,
+                "cooldown_secs": cooldown_secs,
+            })
+        })
+        .collect();
+
+    Ok(json!({
+        "repo": repo.to_string_lossy(),
+        "power_mode": power_mode,
+        "ollama_model": ollama_model,
+        "codegraph_indexed": repo.join(".codegraph").exists(),
+        "tasks": tasks,
+        "branches": branches,
+        "backup_providers": backup_providers,
+        "usage": usage_snapshot(usage),
+    }))
+}
+
+fn emit_state(
+    app: &AppHandle,
+    repo: &Path,
+    store: &Store,
+    usage: &Arc<std::sync::Mutex<UsageStats>>,
+) {
+    let snapshot = state_snapshot(repo, store, usage).unwrap_or_else(|_| json!({}));
+    let _ = app.emit("magi://state", snapshot);
+}
+
+fn record_claude_result_line(usage: &Arc<std::sync::Mutex<UsageStats>>, msg: &str) {
+    if let Some(rest) = msg.split("finished: turns=").nth(1) {
+        let mut turns = 0u64;
+        let mut cost = 0.0f64;
+        if let Some(t_str) = rest.split_whitespace().next() {
+            turns = t_str.parse::<u64>().unwrap_or(0);
+        }
+        if let Some(c_part) = rest.split("cost=$").nth(1) {
+            if let Some(c_str) = c_part.split_whitespace().next() {
+                cost = c_str.parse::<f64>().unwrap_or(0.0);
+            }
+        }
+        if let Ok(mut g) = usage.lock() {
+            g.claude_turns += turns;
+            g.claude_cost_usd += cost;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_orchestrator_with(
+    app: &AppHandle,
+    repo: &Path,
+    db_path: &Path,
+    pending_ask: Arc<Mutex<HashMap<i64, oneshot::Sender<String>>>>,
+    usage: Arc<std::sync::Mutex<UsageStats>>,
+    task_id: i64,
+    claude_model: Option<String>,
+    agy_model: Option<String>,
+) -> Result<Orchestrator, String> {
+    let mut runners: HashMap<String, Arc<dyn Runner>> = HashMap::new();
+    runners.insert(
+        "claude".to_string(),
+        Arc::new(ClaudeRunner::new(claude_model, None, None)),
+    );
+    let agy_runner = match agy_model {
+        Some(m) => AntigravityRunner::new().with_model(m),
+        None => AntigravityRunner::new(),
+    };
+    runners.insert("antigravity".to_string(), Arc::new(agy_runner));
+
+    let app_say = app.clone();
+    let usage_say = Arc::clone(&usage);
+    let say: SayFn = Arc::new(move |level: &str, msg: &str| {
+        if msg.contains("finished: turns=") {
+            record_claude_result_line(&usage_say, msg);
+        }
+        let lvl = match level {
+            "error" => "err",
+            other => other,
+        };
+        let _ = app_say.emit(
+            "magi://log",
+            json!({
+                "level": level,
+                "lvl": lvl,
+                "task_id": task_id,
+                "title": format!("#{task_id}"),
+                "msg": msg,
+            }),
+        );
+    });
+
+    let app_ask = app.clone();
+    let ask: AskFn = Arc::new(move |prompt: String| -> Pin<Box<dyn Future<Output = String> + Send>> {
+        let app_ask = app_ask.clone();
+        let pending_ask = Arc::clone(&pending_ask);
+        Box::pin(async move {
+            let (tx, rx) = oneshot::channel::<String>();
+            {
+                let mut guard = pending_ask.lock().await;
+                guard.insert(task_id, tx);
+            }
+            let _ = app_ask.emit(
+                "magi://prompt",
+                json!({
+                    "task_id": task_id,
+                    "prompt": prompt,
+                    "options": ["y", "n"],
+                }),
+            );
+            let _ = app_ask.emit(
+                "magi://log",
+                json!({
+                    "level": "warn",
+                    "lvl": "warn",
+                    "task_id": task_id,
+                    "title": format!("#{task_id}"),
+                    "msg": format!("PERMISSION REQUIRED: {prompt}"),
+                }),
+            );
+            rx.await.unwrap_or_else(|_| "abort".to_string())
+        })
+    });
+
+    let timeout_secs = std::env::var("HARNESS_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(DEFAULT_TIMEOUT_SECS);
+    let test_cmd = std::env::var("HARNESS_TEST_CMD")
+        .ok()
+        .filter(|v| !v.trim().is_empty());
+
+    Orchestrator::new(
+        repo.to_path_buf(),
+        db_path.to_path_buf(),
+        resolve_mcp_exe(),
+        runners,
+        say,
+        ask,
+        Duration::from_secs(timeout_secs),
+        test_cmd,
+    )
+    .map_err(|e| e.to_string())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_agent_task(
+    app: AppHandle,
+    repo: PathBuf,
+    db_path: PathBuf,
+    store: Store,
+    pending_ask: Arc<Mutex<HashMap<i64, oneshot::Sender<String>>>>,
+    running_tasks: Arc<std::sync::Mutex<HashMap<i64, tauri::async_runtime::JoinHandle<()>>>>,
+    usage: Arc<std::sync::Mutex<UsageStats>>,
+    task_id: i64,
+    requested_agent: &str,
+    strength: &str,
+) -> Result<String, String> {
+    let mut agent = requested_agent.to_lowercase();
+    if agent == "antigravity" && !AntigravityRunner::new().available() {
+        let _ = app.emit(
+            "magi://log",
+            json!({
+                "level": "warn",
+                "lvl": "warn",
+                "agent": "CASPER • 3",
+                "task_id": task_id,
+                "title": format!("#{task_id}"),
+                "msg": "agy CLI not installed — falling back to Claude Code",
+            }),
+        );
+        agent = "claude".to_string();
+    }
+
+    let claude_model = Some(claude_model_for_strength(strength).to_string());
+    let agy_model = Some(gemini_model_for_strength(strength).to_string());
+    let chosen_model = if agent == "antigravity" {
+        agy_model.clone().unwrap_or_default()
+    } else {
+        claude_model.clone().unwrap_or_default()
+    };
+
+    let orch = build_orchestrator_with(
+        &app,
+        &repo,
+        &db_path,
+        Arc::clone(&pending_ask),
+        Arc::clone(&usage),
+        task_id,
+        claude_model,
+        agy_model,
+    )?;
+
+    let app_bg = app.clone();
+    let agent_bg = agent.clone();
+    let strength_bg = strength.to_string();
+    let repo_label = repo.to_string_lossy().to_string();
+    let running_cleanup = Arc::clone(&running_tasks);
+    let handle = tauri::async_runtime::spawn(async move {
+        // Pre-edit repository permission gate
+        let (tx, rx) = oneshot::channel::<String>();
+        {
+            let mut guard = pending_ask.lock().await;
+            guard.insert(task_id, tx);
+        }
+        let perm_msg = format!(
+            "Permission: allow {agent_bg} ({chosen_model}) to create worktree & edit files in {repo_label}?"
+        );
+        let _ = app_bg.emit(
+            "magi://prompt",
+            json!({
+                "task_id": task_id,
+                "prompt": perm_msg,
+                "options": ["y", "n"],
+            }),
+        );
+        let _ = app_bg.emit(
+            "magi://log",
+            json!({
+                "level": "warn",
+                "lvl": "warn",
+                "agent": "GATE",
+                "task_id": task_id,
+                "title": format!("#{task_id}"),
+                "msg": perm_msg,
+            }),
+        );
+        let ans = rx.await.unwrap_or_else(|_| "n".to_string());
+        if !matches!(ans.trim().to_lowercase().as_str(), "y" | "yes" | "approve") {
+            let _ = app_bg.emit(
+                "magi://log",
+                json!({
+                    "level": "warn",
+                    "lvl": "warn",
+                    "agent": "GATE",
+                    "task_id": task_id,
+                    "title": format!("#{task_id}"),
+                    "msg": "Denied by user — task left open",
+                }),
+            );
+            emit_state(&app_bg, &repo, &store, &usage);
+            if let Ok(mut g) = running_cleanup.lock() {
+                g.remove(&task_id);
+            }
+            return;
+        }
+
+        if let Ok(mut g) = usage.lock() {
+            if agent_bg == "antigravity" {
+                g.agy_runs += 1;
+            } else {
+                g.claude_runs += 1;
+            }
+        }
+        let _ = app_bg.emit(
+            "magi://log",
+            json!({
+                "level": "info",
+                "lvl": "ok",
+                "agent": agent_bg.to_uppercase(),
+                "task_id": task_id,
+                "title": format!("#{task_id}"),
+                "msg": format!("auto-dispatched ({strength_bg} -> {chosen_model})"),
+            }),
+        );
+        emit_state(&app_bg, &repo, &store, &usage);
+
+        // Emit state every 2s while running so in_progress/needs_input/blocked/done appear live.
+        let poll_app = app_bg.clone();
+        let poll_repo = repo.clone();
+        let poll_store = store.clone();
+        let poll_usage = Arc::clone(&usage);
+        let poll_task = tauri::async_runtime::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(2));
+            loop {
+                ticker.tick().await;
+                emit_state(&poll_app, &poll_repo, &poll_store, &poll_usage);
+            }
+        });
+
+        let result = orch.run_task(task_id, &agent_bg).await;
+        poll_task.abort();
+
+        match result {
+            Ok(task) => {
+                let _ = app_bg.emit(
+                    "magi://log",
+                    json!({
+                        "level": "info",
+                        "lvl": "ok",
+                        "agent": agent_bg.to_uppercase(),
+                        "task_id": task_id,
+                        "title": format!("#{task_id}"),
+                        "msg": format!("task finished ({})", task.status),
+                    }),
+                );
+            }
+            Err(err) => {
+                let _ = app_bg.emit(
+                    "magi://log",
+                    json!({
+                        "level": "error",
+                        "lvl": "err",
+                        "agent": agent_bg.to_uppercase(),
+                        "task_id": task_id,
+                        "title": format!("#{task_id}"),
+                        "msg": format!("task failed: {err}"),
+                    }),
+                );
+            }
+        }
+        if let Ok(mut g) = running_cleanup.lock() {
+            g.remove(&task_id);
+        }
+        emit_state(&app_bg, &repo, &store, &usage);
+    });
+    if let Ok(mut g) = running_tasks.lock() {
+        g.insert(task_id, handle);
+    }
+
+    Ok(agent)
+}
+
+#[tauri::command]
+async fn pick_folder() -> Result<Value, String> {
+    let picked = tokio::task::spawn_blocking(|| {
+        rfd::FileDialog::new()
+            .set_title("Select target repository folder")
+            .pick_folder()
+    })
+    .await
+    .map_err(|e| format!("folder dialog failed: {e}"))?;
+    Ok(json!({
+        "ok": true,
+        "path": picked.map(|p| p.to_string_lossy().to_string()),
+    }))
+}
+
+#[tauri::command]
+async fn answer_prompt(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    answer: String,
+    task_id: Option<i64>,
+) -> Result<Value, String> {
+    let pending = Arc::clone(&state.pending_ask);
+    let tx_opt = {
+        let mut guard = pending.lock().await;
+        if let Some(id) = task_id {
+            guard.remove(&id)
+        } else {
+            let first_key = guard.keys().next().copied();
+            first_key.and_then(|k| guard.remove(&k))
+        }
+    };
+    if let Some(tx) = tx_opt {
+        let _ = tx.send(answer.clone());
+        let _ = app.emit(
+            "magi://log",
+            json!({
+                "level": "info",
+                "lvl": "you",
+                "agent": "USER",
+                "task_id": task_id,
+                "title": task_id.map(|id| format!("#{id}")).unwrap_or_else(|| "GATE".to_string()),
+                "msg": format!("prompt answered: {answer}"),
+            }),
+        );
+        return Ok(json!({ "ok": true, "delivered": true }));
+    }
+    Ok(json!({ "ok": false, "delivered": false }))
+}
+
+#[tauri::command]
+fn save_tree_snapshot(app: AppHandle, state: State<'_, AppState>) -> Result<Value, String> {
+    let (repo, _db, store) = state.ctx_clone()?;
+    let tasks = store.list_tasks(None, None).map_err(|e| e.to_string())?;
+    let branches = list_git_branches(&repo);
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let dir = repo.join(".harness").join("snapshots");
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("failed to create {}: {e}", dir.display()))?;
+    let out_path = dir.join(format!("trees-{ts}.json"));
+    let payload = json!({
+        "saved_at_unix": ts,
+        "repo": repo.to_string_lossy(),
+        "branches": branches,
+        "tasks": tasks,
+    });
+    std::fs::write(
+        &out_path,
+        serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| format!("failed to write snapshot: {e}"))?;
+    let path_str = out_path.to_string_lossy().to_string();
+    let _ = app.emit(
+        "magi://log",
+        json!({
+            "level": "info",
+            "lvl": "ok",
+            "agent": "MAGI",
+            "title": "SNAPSHOT",
+            "msg": format!("Saved tree snapshot ({} tasks, {} branches) -> {path_str}", tasks.len(), branches.len()),
+        }),
+    );
+    Ok(json!({
+        "ok": true,
+        "path": path_str,
+        "task_count": tasks.len(),
+        "branch_count": branches.len(),
+    }))
+}
+
+#[tauri::command]
+fn set_repo(app: AppHandle, state: State<'_, AppState>, path: String) -> Result<Value, String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("repo path cannot be empty".to_string());
+    }
+    let repo = PathBuf::from(trimmed);
+    std::fs::create_dir_all(&repo)
+        .map_err(|e| format!("failed to create directory {}: {e}", repo.display()))?;
+    if !repo.join(".git").exists() {
+        git_cmd(&repo, &["init", "-b", "main"])?;
+        let readme = repo.join("README.md");
+        if !readme.exists() {
+            let name = repo
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("project");
+            std::fs::write(&readme, format!("# {name}\n"))
+                .map_err(|e| format!("failed to write README.md: {e}"))?;
+        }
+        git_cmd(&repo, &["add", "-A"])?;
+        git_cmd(&repo, &["commit", "-m", "Initial commit"])?;
+    }
+
+    let db_dir = repo.join(".harness");
+    std::fs::create_dir_all(&db_dir)
+        .map_err(|e| format!("failed to create {}: {e}", db_dir.display()))?;
+    let db_path = db_dir.join("harness.db");
+    let store = Store::open(&db_path).map_err(|e| format!("failed to open db: {e}"))?;
+    store
+        .init()
+        .map_err(|e| format!("failed to init db schema: {e}"))?;
+
+    {
+        let mut g = state
+            .ctx
+            .lock()
+            .map_err(|_| "repo context lock poisoned".to_string())?;
+        g.repo = repo.clone();
+        g.db_path = db_path;
+        g.store = store.clone();
+    }
+
+    let repo_str = repo.to_string_lossy().to_string();
+    let _ = app.emit(
+        "magi://log",
+        json!({
+            "level": "info",
+            "lvl": "ok",
+            "agent": "MAGI",
+            "title": "REPO",
+            "msg": format!("Switched active repo to {repo_str}"),
+        }),
+    );
+    emit_state(&app, &repo, &store, &state.usage);
+    Ok(json!({
+        "ok": true,
+        "repo": repo_str,
+    }))
+}
+
+#[tauri::command]
+fn get_state(state: State<'_, AppState>) -> Result<Value, String> {
+    let (repo, _db, store) = state.ctx_clone()?;
+    state_snapshot(&repo, &store, &state.usage)
+}
+
+#[tauri::command]
+fn create_task(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    title: String,
+    description: Option<String>,
+    parent_id: Option<i64>,
+) -> Result<Value, String> {
+    let (repo, _db, store) = state.ctx_clone()?;
+    let desc = description.as_deref().unwrap_or("");
+    let res = store
+        .create_task(&title, desc, parent_id)
+        .map_err(|e| e.to_string())?;
+    emit_state(&app, &repo, &store, &state.usage);
+    Ok(res)
+}
+
+#[tauri::command]
+async fn decide_task(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    task_id: i64,
+    decision: String,
+    note: Option<String>,
+) -> Result<Value, String> {
+    let (repo, _db, store) = state.ctx_clone()?;
+    let res = store
+        .decide(task_id, &decision, note.as_deref())
+        .map_err(|e| e.to_string())?;
+
+    let pending = Arc::clone(&state.pending_ask);
+    let tx_opt = {
+        let mut guard = pending.lock().await;
+        guard.remove(&task_id)
+    };
+    if let Some(tx) = tx_opt {
+        let reply = match note.as_deref() {
+            Some(n) if !n.trim().is_empty() => format!("{decision}: {n}"),
+            _ => decision,
+        };
+        let _ = tx.send(reply);
+    }
+
+    emit_state(&app, &repo, &store, &state.usage);
+    Ok(res)
+}
+
+#[tauri::command]
+fn send_user_message(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    to_agent: String,
+    message: String,
+    task_id: Option<i64>,
+) -> Result<Value, String> {
+    let (_repo, _db, store) = state.ctx_clone()?;
+    let res = store
+        .send_message(USER, &to_agent, &message, task_id)
+        .map_err(|e| e.to_string())?;
+    let _ = app.emit(
+        "magi://log",
+        json!({
+            "level": "info",
+            "lvl": "you",
+            "agent": "USER",
+            "task_id": task_id,
+            "title": format!("-> {to_agent}"),
+            "msg": message,
+        }),
+    );
+    Ok(res)
+}
+
+#[tauri::command]
+fn set_power_mode(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    mode: String,
+) -> Result<Value, String> {
+    let (repo, _db, store) = state.ctx_clone()?;
+    let actual = store.set_power_mode(&mode).map_err(|e| e.to_string())?;
+    emit_state(&app, &repo, &store, &state.usage);
+    let lvl = if actual == "low_power" { "warn" } else { "ok" };
+    let _ = app.emit(
+        "magi://log",
+        json!({
+            "level": lvl,
+            "lvl": lvl,
+            "agent": "MAGI",
+            "title": "POWER",
+            "msg": format!("power_mode set to {actual}"),
+        }),
+    );
+    Ok(json!({
+        "ok": true,
+        "power_mode": actual,
+    }))
+}
+
+fn query_nvidia_gpu() -> Option<Value> {
+    let mut cmd = std::process::Command::new("nvidia-smi");
+    cmd.args([
+        "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu",
+        "--format=csv,noheader,nounits",
+    ]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let line = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .next()?
+        .trim()
+        .to_string();
+    let parts: Vec<&str> = line.split(',').map(|s| s.trim()).collect();
+    if parts.len() < 5 {
+        return None;
+    }
+    Some(json!({
+        "name": parts[0],
+        "util_pct": parts[1].parse::<u32>().unwrap_or(0),
+        "vram_used_mb": parts[2].parse::<u64>().unwrap_or(0),
+        "vram_total_mb": parts[3].parse::<u64>().unwrap_or(0),
+        "temp_c": parts[4].parse::<u32>().unwrap_or(0),
+    }))
+}
+
+#[tauri::command]
+async fn get_diagnostics(state: State<'_, AppState>) -> Result<Value, String> {
+    let (cpu_pct, ram_used_mb, ram_total_mb) = {
+        let mut sys = state.sys.lock().map_err(|_| "sysinfo lock poisoned".to_string())?;
+        sys.refresh_cpu_usage();
+        sys.refresh_memory();
+        let used = sys.used_memory() / (1024 * 1024);
+        let total = sys.total_memory() / (1024 * 1024);
+        (sys.global_cpu_usage(), used, total)
+    };
+
+    let gpu = tokio::task::spawn_blocking(query_nvidia_gpu)
+        .await
+        .ok()
+        .flatten();
+
+    let ollama = match state
+        .http
+        .get("http://localhost:11434/api/ps")
+        .send()
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => match resp.json::<Value>().await {
+            Ok(body) => body.get("models").and_then(|v| v.as_array()).map(|arr| {
+                arr.iter()
+                    .map(|m| {
+                        let name = m.get("name").and_then(|v| v.as_str()).unwrap_or("unknown");
+                        let size_mb = m.get("size").and_then(|v| v.as_u64()).unwrap_or(0) / (1024 * 1024);
+                        let vram_mb = m.get("size_vram").and_then(|v| v.as_u64()).unwrap_or(0) / (1024 * 1024);
+                        let ram_mb = size_mb.saturating_sub(vram_mb);
+                        json!({
+                            "name": name,
+                            "size_mb": size_mb,
+                            "vram_mb": vram_mb,
+                            "ram_mb": ram_mb,
+                        })
+                    })
+                    .collect::<Vec<Value>>()
+            }),
+            Err(_) => None,
+        },
+        _ => None,
+    };
+
+    Ok(json!({
+        "cpu_pct": cpu_pct,
+        "ram_used_mb": ram_used_mb,
+        "ram_total_mb": ram_total_mb,
+        "gpu": gpu,
+        "ollama": ollama,
+        "usage": usage_snapshot(&state.usage),
+    }))
+}
+
+#[tauri::command]
+async fn list_ollama_models(state: State<'_, AppState>) -> Result<Value, String> {
+    let (repo, _db, store) = state.ctx_clone()?;
+    let selected = resolve_providers(&repo, &store)
+        .into_iter()
+        .find(|p| p.name == "ollama")
+        .map(|p| p.model)
+        .unwrap_or_default();
+
+    let mut models: Vec<String> = Vec::new();
+    if let Ok(resp) = state
+        .http
+        .get("http://localhost:11434/api/tags")
+        .send()
+        .await
+    {
+        if resp.status().is_success() {
+            if let Ok(body) = resp.json::<Value>().await {
+                if let Some(arr) = body.get("models").and_then(|v| v.as_array()) {
+                    for m in arr {
+                        if let Some(name) = m.get("name").and_then(|v| v.as_str()) {
+                            models.push(name.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !selected.is_empty() && !models.iter().any(|m| m == &selected) {
+        models.insert(0, selected.clone());
+    }
+
+    Ok(json!({
+        "models": models,
+        "selected": selected,
+    }))
+}
+
+#[tauri::command]
+fn set_ollama_model(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    model: String,
+) -> Result<Value, String> {
+    let (repo, _db, store) = state.ctx_clone()?;
+    let trimmed = model.trim();
+    if trimmed.is_empty() {
+        return Err("model name cannot be empty".to_string());
+    }
+    store
+        .set_meta("ollama_model", trimmed)
+        .map_err(|e| e.to_string())?;
+    emit_state(&app, &repo, &store, &state.usage);
+    let _ = app.emit(
+        "magi://log",
+        json!({
+            "level": "info",
+            "lvl": "ok",
+            "agent": "BALTHASAR • 1",
+            "title": "MODEL",
+            "msg": format!("switched local Ollama model to {trimmed}"),
+        }),
+    );
+    Ok(json!({
+        "ok": true,
+        "model": trimmed,
+    }))
+}
+
+fn ensure_magi_md(repo: &Path) -> Result<String, String> {
+    let path = repo.join("MAGI.md");
+    if path.exists() {
+        return std::fs::read_to_string(&path)
+            .map_err(|e| format!("failed to read {}: {e}", path.display()));
+    }
+    let name = repo
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("project");
+    let template = format!(
+        "# {name} — MAGI Context\n\n\
+        ## Goal\n\
+        Describe what this repository does and what you are building.\n\n\
+        ## Architecture & Key Files\n\
+        - List the main entry points and directories here.\n\n\
+        ## Rules & Notes\n\
+        - Use `codegraph explore \"<query>\"` when `.codegraph/` is present to save context/search time.\n"
+    );
+    std::fs::write(&path, &template)
+        .map_err(|e| format!("failed to create {}: {e}", path.display()))?;
+    Ok(template)
+}
+
+#[tauri::command]
+fn read_magi_md(state: State<'_, AppState>) -> Result<Value, String> {
+    let (repo, _db, _store) = state.ctx_clone()?;
+    let content = ensure_magi_md(&repo)?;
+    Ok(json!({
+        "ok": true,
+        "path": repo.join("MAGI.md").to_string_lossy(),
+        "content": content,
+    }))
+}
+
+#[tauri::command]
+fn save_magi_md(app: AppHandle, state: State<'_, AppState>, content: String) -> Result<Value, String> {
+    let (repo, _db, _store) = state.ctx_clone()?;
+    let path = repo.join("MAGI.md");
+    std::fs::write(&path, &content)
+        .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
+    let _ = app.emit(
+        "magi://log",
+        json!({
+            "level": "info",
+            "lvl": "ok",
+            "agent": "MAGI",
+            "title": "MAGI.md",
+            "msg": format!("Saved {}", path.display()),
+        }),
+    );
+    Ok(json!({ "ok": true }))
+}
+
+#[tauri::command]
+async fn index_codegraph(app: AppHandle, state: State<'_, AppState>) -> Result<Value, String> {
+    let (repo, _db, store) = state.ctx_clone()?;
+    let action = if repo.join(".codegraph").exists() {
+        "sync"
+    } else {
+        "index"
+    };
+    let repo_bg = repo.clone();
+    let action_owned = action.to_string();
+    let output = tokio::task::spawn_blocking(move || -> Result<String, String> {
+        let exe = if cfg!(windows) {
+            "codegraph.cmd"
+        } else {
+            "codegraph"
+        };
+        let mut cmd = std::process::Command::new(exe);
+        cmd.arg(&action_owned).current_dir(&repo_bg);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+        }
+        let out = cmd
+            .output()
+            .map_err(|e| format!("failed to run {exe} {action_owned}: {e}"))?;
+        let combined = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        if !out.status.success() {
+            return Err(format!("{exe} {action_owned} failed: {}", combined.trim()));
+        }
+        Ok(combined.trim().to_string())
+    })
+    .await
+    .map_err(|e| format!("codegraph task failed: {e}"))??;
+
+    let _ = app.emit(
+        "magi://log",
+        json!({
+            "level": "info",
+            "lvl": "ok",
+            "agent": "GRAPH",
+            "title": action.to_uppercase(),
+            "msg": if output.is_empty() { format!("codegraph {action} complete") } else { output.lines().take(3).collect::<Vec<_>>().join(" | ") },
+        }),
+    );
+    emit_state(&app, &repo, &store, &state.usage);
+    Ok(json!({
+        "ok": true,
+        "action": action,
+        "output": output,
+    }))
+}
+
+#[tauri::command]
+async fn local_chat(
+    state: State<'_, AppState>,
+    messages: Vec<magi_runners::ChatMessage>,
+) -> Result<Value, String> {
+    let (repo, _db, store) = state.ctx_clone()?;
+    let power_mode = store.get_power_mode().unwrap_or_else(|_| "normal".to_string());
+    let tasks = store.list_tasks(None, None).unwrap_or_default();
+    let task_lines = if tasks.is_empty() {
+        "none".to_string()
+    } else {
+        tasks
+            .iter()
+            .take(15)
+            .map(|t| {
+                let owner = t.owner_agent.as_deref().unwrap_or("unassigned");
+                let summary = t.summary.as_deref().unwrap_or("");
+                if summary.is_empty() {
+                    format!("#{} [{}] ({}) {}", t.id, t.status, owner, t.title)
+                } else {
+                    format!("#{} [{}] ({}) {} — {}", t.id, t.status, owner, t.title, summary)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("; ")
+    };
+    let magi_ctx: String = std::fs::read_to_string(repo.join("MAGI.md"))
+        .unwrap_or_default()
+        .chars()
+        .take(3000)
+        .collect();
+    let magi_block = if magi_ctx.trim().is_empty() {
+        String::new()
+    } else {
+        format!("\n\nRepo context (MAGI.md):\n{}", magi_ctx.trim())
+    };
+    let system = format!(
+        "You are BALTHASAR-1, the read-only coordinator chat for the MAGI multi-agent harness. \
+        Report exact task statuses from Live state concisely. \
+        Do NOT ask 'want me to start subtask X?' — you cannot start tasks from plain chat; \
+        tell the user to click a task tree to approve/run it or use 'Plan & Delegate' to dispatch new work.\n\
+        Live state — Active repo: {} | Power mode: {} | Current tasks: {}{}",
+        repo.to_string_lossy(),
+        power_mode,
+        task_lines,
+        magi_block
+    );
+    let router = BackupPowerRouter::new(Some(resolve_providers(&repo, &store)));
+    let (provider, reply) = router
+        .chat(&messages, Some(&system), 1024, Duration::from_secs(300))
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(json!({
+        "ok": true,
+        "provider": provider,
+        "reply": reply,
+    }))
+}
+
+#[tauri::command]
+async fn plan_goal(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    goal: String,
+) -> Result<Value, String> {
+    let (repo, db_path, store) = state.ctx_clone()?;
+    let router = BackupPowerRouter::new(Some(resolve_providers(&repo, &store)));
+    let (provider, specs) = router.decompose(&goal).await.map_err(|e| e.to_string())?;
+
+    if specs.is_empty() {
+        let _ = app.emit(
+            "magi://log",
+            json!({
+                "level": "info",
+                "lvl": "ok",
+                "agent": "BALTHASAR • 1",
+                "title": "ROUTE",
+                "msg": "No subagents needed for casual message",
+            }),
+        );
+        return Ok(json!({
+            "ok": true,
+            "provider": provider,
+            "chat_only": true,
+            "subtasks": [],
+        }));
+    }
+
+    let desc = format!("Decomposed by backup power ({provider})");
+    let parent_res = store
+        .create_task(&goal, &desc, None)
+        .map_err(|e| e.to_string())?;
+    if parent_res.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+        let msg = parent_res
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("failed to create parent task");
+        return Err(msg.to_string());
+    }
+    let parent = parent_res.get("task").cloned().ok_or("missing parent task")?;
+    let parent_id = parent
+        .get("id")
+        .and_then(|v| v.as_i64())
+        .ok_or("missing parent task id")?;
+    let power_mode = store.get_power_mode().unwrap_or_else(|_| "normal".to_string());
+    let mut subtasks = Vec::new();
+    for spec in specs {
+        let child_desc = format!(
+            "[agent: {} | strength: {}]\n{}",
+            spec.agent, spec.strength, spec.description
+        );
+        let child_res = store
+            .create_task(&spec.title, &child_desc, Some(parent_id))
+            .map_err(|e| e.to_string())?;
+        if child_res.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+            if let Some(child) = child_res.get("task").cloned() {
+                if let Some(child_id) = child.get("id").and_then(|v| v.as_i64()) {
+                    if spec.agent != "local" && power_mode != "low_power" {
+                        let _ = spawn_agent_task(
+                            app.clone(),
+                            repo.clone(),
+                            db_path.clone(),
+                            store.clone(),
+                            Arc::clone(&state.pending_ask),
+                            Arc::clone(&state.running_tasks),
+                            Arc::clone(&state.usage),
+                            child_id,
+                            &spec.agent,
+                            &spec.strength,
+                        );
+                    }
+                }
+                subtasks.push(child);
+            }
+        }
+    }
+    let _ = app.emit(
+        "magi://log",
+        json!({
+            "level": "info",
+            "lvl": "ok",
+            "agent": "MAGI",
+            "title": "PLAN",
+            "msg": format!("planned goal via {provider}: {} subtasks auto-dispatched", subtasks.len()),
+        }),
+    );
+    emit_state(&app, &repo, &store, &state.usage);
+    Ok(json!({
+        "ok": true,
+        "provider": provider,
+        "chat_only": false,
+        "task": parent,
+        "subtasks": subtasks,
+    }))
+}
+
+#[tauri::command]
+async fn kill_task_tree(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    task_id: i64,
+) -> Result<Value, String> {
+    let (repo, _db, store) = state.ctx_clone()?;
+    let removed = store
+        .delete_task_tree(task_id)
+        .map_err(|e| e.to_string())?;
+    let count = removed.len();
+
+    let mut kill_ids: Vec<i64> = removed.iter().map(|t| t.id).collect();
+    if !kill_ids.contains(&task_id) {
+        kill_ids.push(task_id);
+    }
+    if let Ok(mut g) = state.running_tasks.lock() {
+        for id in &kill_ids {
+            if let Some(handle) = g.remove(id) {
+                handle.abort();
+            }
+        }
+    }
+    {
+        let mut guard = state.pending_ask.lock().await;
+        for id in &kill_ids {
+            guard.remove(id);
+        }
+    }
+
+    let wm = WorktreeManager::new(&repo, None);
+    for t in &removed {
+        if let Some(owner) = t.owner_agent.as_deref() {
+            let _ = wm.remove(owner, t.id, false).await;
+        }
+    }
+
+    let _ = app.emit(
+        "magi://log",
+        json!({
+            "level": "error",
+            "lvl": "err",
+            "agent": "MAGI",
+            "title": "KILL",
+            "msg": format!("KILLED task tree #{task_id} ({count} tasks removed)"),
+        }),
+    );
+    emit_state(&app, &repo, &store, &state.usage);
+    Ok(json!({
+        "ok": true,
+        "removed": count,
+    }))
+}
+
+#[tauri::command]
+async fn run_task(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    task_id: i64,
+    agent: String,
+    strength: Option<String>,
+) -> Result<Value, String> {
+    let (repo, db_path, store) = state.ctx_clone()?;
+    let actual_agent = spawn_agent_task(
+        app.clone(),
+        repo.clone(),
+        db_path,
+        store.clone(),
+        Arc::clone(&state.pending_ask),
+        Arc::clone(&state.running_tasks),
+        Arc::clone(&state.usage),
+        task_id,
+        &agent,
+        strength.as_deref().unwrap_or("medium"),
+    )?;
+    emit_state(&app, &repo, &store, &state.usage);
+    Ok(json!({
+        "ok": true,
+        "started": true,
+        "task_id": task_id,
+        "agent": actual_agent,
+    }))
+}
+
+pub fn run() {
+    let state = AppState::from_env().expect("failed to initialize MAGI app state");
+    tauri::Builder::default()
+        .manage(state)
+        .invoke_handler(tauri::generate_handler![
+            pick_folder,
+            answer_prompt,
+            save_tree_snapshot,
+            set_repo,
+            get_state,
+            create_task,
+            decide_task,
+            send_user_message,
+            set_power_mode,
+            get_diagnostics,
+            list_ollama_models,
+            set_ollama_model,
+            read_magi_md,
+            save_magi_md,
+            index_codegraph,
+            local_chat,
+            plan_goal,
+            kill_task_tree,
+            run_task,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running tauri application");
+}

@@ -1,0 +1,1195 @@
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use rusqlite::types::Value as SqlValue;
+use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Row};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::CoreError;
+
+pub const MAX_TURNS: i64 = 10;
+pub const MAX_PING_PONG: i64 = 3;
+pub const MAX_DEPTH: i64 = 3;
+pub const MAX_CHILDREN: i64 = 6;
+
+pub const USER: &str = "user";
+pub const TERMINAL: &[&str] = &["done", "cancelled"];
+
+const NOW_SQL: &str = "strftime('%Y-%m-%dT%H:%M:%fZ','now')";
+
+const SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS tasks (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  parent_id INTEGER REFERENCES tasks(id),
+  depth INTEGER NOT NULL DEFAULT 0,
+  title TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'open'
+    CHECK (status IN ('open','in_progress','needs_input','blocked','done','cancelled')),
+  owner_agent TEXT,
+  branch_name TEXT,
+  summary TEXT,
+  pending_question TEXT,
+  pending_options TEXT,
+  decision TEXT,
+  decision_note TEXT,
+  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+  updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+);
+CREATE TABLE IF NOT EXISTS task_updates (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  task_id INTEGER NOT NULL REFERENCES tasks(id),
+  agent_id TEXT NOT NULL,
+  stage TEXT,
+  summary TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+);
+CREATE TABLE IF NOT EXISTS messages (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  from_agent TEXT NOT NULL,
+  to_agent TEXT NOT NULL,
+  task_id INTEGER,
+  body TEXT NOT NULL,
+  read_at TEXT,
+  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+);
+CREATE INDEX IF NOT EXISTS idx_messages_inbox ON messages(to_agent, read_at);
+CREATE TABLE IF NOT EXISTS meta (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS agent_runs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  task_id INTEGER REFERENCES tasks(id),
+  agent_id TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'running',
+  turns INTEGER NOT NULL DEFAULT 0,
+  ping_pongs INTEGER NOT NULL DEFAULT 0,
+  started_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+  ended_at TEXT
+);
+"#;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    pub max_turns: i64,
+    pub max_ping_pong: i64,
+    pub max_depth: i64,
+    pub max_children: i64,
+}
+
+impl Limits {
+    pub fn from_env() -> Self {
+        Self {
+            max_turns: env_i64("HARNESS_MAX_TURNS", MAX_TURNS),
+            max_ping_pong: env_i64("HARNESS_MAX_PING_PONG", MAX_PING_PONG),
+            max_depth: env_i64("HARNESS_MAX_DEPTH", MAX_DEPTH),
+            max_children: env_i64("HARNESS_MAX_CHILDREN", MAX_CHILDREN),
+        }
+    }
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self::from_env()
+    }
+}
+
+fn env_i64(key: &str, default: i64) -> i64 {
+    std::env::var(key)
+        .ok()
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(default)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Task {
+    pub id: i64,
+    pub parent_id: Option<i64>,
+    pub depth: i64,
+    pub title: String,
+    pub description: String,
+    pub status: String,
+    pub owner_agent: Option<String>,
+    pub branch_name: Option<String>,
+    pub summary: Option<String>,
+    pub pending_question: Option<String>,
+    pub pending_options: Option<String>,
+    pub decision: Option<String>,
+    pub decision_note: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Message {
+    pub id: i64,
+    pub from_agent: String,
+    pub to_agent: String,
+    pub task_id: Option<i64>,
+    pub body: String,
+    pub read_at: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TaskUpdate {
+    pub id: i64,
+    pub task_id: i64,
+    pub agent_id: String,
+    pub stage: Option<String>,
+    pub summary: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AgentRun {
+    pub id: i64,
+    pub task_id: Option<i64>,
+    pub agent_id: String,
+    pub status: String,
+    pub turns: i64,
+    pub ping_pongs: i64,
+    pub started_at: String,
+    pub ended_at: Option<String>,
+}
+
+#[derive(Clone)]
+pub struct Store {
+    path: PathBuf,
+    conn: Arc<Mutex<Connection>>,
+    limits: Arc<Limits>,
+}
+
+impl std::fmt::Debug for Store {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Store")
+            .field("path", &self.path)
+            .field("limits", &self.limits)
+            .finish()
+    }
+}
+
+impl Store {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, CoreError> {
+        Self::open_with_limits(path, Limits::from_env())
+    }
+
+    pub fn open_with_limits(path: impl AsRef<Path>, limits: Limits) -> Result<Self, CoreError> {
+        let path_buf = path.as_ref().to_path_buf();
+        let conn = Connection::open(&path_buf)?;
+        conn.execute_batch("PRAGMA busy_timeout=30000;")?;
+        Ok(Self {
+            path: path_buf,
+            conn: Arc::new(Mutex::new(conn)),
+            limits: Arc::new(limits),
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn limits(&self) -> Limits {
+        *self.limits
+    }
+
+    pub fn with_limits(mut self, limits: Limits) -> Self {
+        self.limits = Arc::new(limits);
+        self
+    }
+
+    pub fn init(&self) -> Result<(), CoreError> {
+        let conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
+        conn.execute_batch("PRAGMA busy_timeout=30000; PRAGMA journal_mode=WAL;")?;
+        conn.execute_batch(SCHEMA)?;
+        Ok(())
+    }
+
+    fn tx<F, T>(&self, f: F) -> Result<T, CoreError>
+    where
+        F: FnOnce(&Connection) -> Result<T, CoreError>,
+    {
+        let conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
+        conn.execute_batch("PRAGMA busy_timeout=30000; BEGIN IMMEDIATE;")?;
+        match f(&conn) {
+            Ok(val) => {
+                conn.execute_batch("COMMIT;")?;
+                Ok(val)
+            }
+            Err(err) => {
+                let _ = conn.execute_batch("ROLLBACK;");
+                Err(err)
+            }
+        }
+    }
+
+    pub fn create_task(
+        &self,
+        title: &str,
+        description: &str,
+        parent_id: Option<i64>,
+    ) -> Result<Value, CoreError> {
+        let limits = *self.limits;
+        self.tx(|conn| {
+            let mut depth = 0_i64;
+            if let Some(pid) = parent_id {
+                let Some(parent) = fetch_task(conn, pid)? else {
+                    return Ok(json!({"ok": false, "error": "parent task not found"}));
+                };
+                depth = parent.depth + 1;
+                if depth > limits.max_depth {
+                    return Ok(json!({
+                        "ok": false,
+                        "error": format!("depth cap {} reached; do this subtask yourself", limits.max_depth)
+                    }));
+                }
+                let count: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM tasks WHERE parent_id=?1",
+                    params![pid],
+                    |row| row.get(0),
+                )?;
+                if count >= limits.max_children {
+                    return Ok(json!({
+                        "ok": false,
+                        "error": format!("child cap {} reached for task {}", limits.max_children, pid)
+                    }));
+                }
+            }
+            conn.execute(
+                "INSERT INTO tasks(title, description, parent_id, depth) VALUES (?1,?2,?3,?4)",
+                params![title, description, parent_id, depth],
+            )?;
+            let id = conn.last_insert_rowid();
+            let task = fetch_task(conn, id)?;
+            Ok(json!({"ok": true, "task": task}))
+        })
+    }
+
+    pub fn list_tasks(
+        &self,
+        status: Option<&str>,
+        parent_id: Option<i64>,
+    ) -> Result<Vec<Task>, CoreError> {
+        self.tx(|conn| {
+            let mut clauses: Vec<&str> = Vec::new();
+            let mut args: Vec<SqlValue> = Vec::new();
+            if let Some(st) = status {
+                if !st.is_empty() {
+                    clauses.push("status=?");
+                    args.push(SqlValue::Text(st.to_string()));
+                }
+            }
+            if let Some(pid) = parent_id {
+                clauses.push("parent_id=?");
+                args.push(SqlValue::Integer(pid));
+            }
+            let sql = if clauses.is_empty() {
+                "SELECT * FROM tasks ORDER BY id".to_string()
+            } else {
+                format!("SELECT * FROM tasks WHERE {} ORDER BY id", clauses.join(" AND "))
+            };
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(params_from_iter(args), row_to_task)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(CoreError::from)
+        })
+    }
+
+    pub fn get_task(&self, task_id: i64) -> Result<Option<Task>, CoreError> {
+        self.tx(|conn| fetch_task(conn, task_id))
+    }
+
+    pub fn get_meta(&self, key: &str) -> Result<Option<String>, CoreError> {
+        self.tx(|conn| {
+            let val: Option<String> = conn
+                .query_row("SELECT value FROM meta WHERE key=?1", params![key], |row| {
+                    row.get(0)
+                })
+                .optional()?;
+            Ok(val)
+        })
+    }
+
+    pub fn set_meta(&self, key: &str, value: &str) -> Result<(), CoreError> {
+        self.tx(|conn| {
+            conn.execute(
+                "INSERT INTO meta(key, value) VALUES (?1, ?2) \
+                 ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                params![key, value],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn get_power_mode(&self) -> Result<String, CoreError> {
+        self.tx(|conn| {
+            let val: Option<String> = conn
+                .query_row(
+                    "SELECT value FROM meta WHERE key='power_mode'",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Ok(val.unwrap_or_else(|| "normal".to_string()))
+        })
+    }
+
+    pub fn set_power_mode(&self, mode: &str) -> Result<String, CoreError> {
+        if mode != "normal" && mode != "low_power" {
+            return Err(CoreError::InvalidArgument(
+                "power mode must be 'normal' or 'low_power'".to_string(),
+            ));
+        }
+        self.tx(|conn| {
+            conn.execute(
+                "INSERT INTO meta(key, value) VALUES ('power_mode', ?1) \
+                 ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                params![mode],
+            )?;
+            Ok(mode.to_string())
+        })
+    }
+
+    pub fn delete_task_tree(&self, task_id: i64) -> Result<Vec<Task>, CoreError> {
+        self.tx(|conn| {
+            let mut stmt = conn.prepare(
+                "WITH RECURSIVE sub(id) AS (
+                    SELECT id FROM tasks WHERE id = ?1
+                    UNION ALL
+                    SELECT t.id FROM tasks t JOIN sub s ON t.parent_id = s.id
+                 )
+                 SELECT id FROM sub ORDER BY id DESC",
+            )?;
+            let ids: Vec<i64> = stmt
+                .query_map(params![task_id], |row| row.get(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            drop(stmt);
+
+            let mut removed = Vec::with_capacity(ids.len());
+            for id in &ids {
+                if let Some(t) = fetch_task(conn, *id)? {
+                    removed.push(t);
+                }
+            }
+
+            if !ids.is_empty() {
+                for id in &ids {
+                    conn.execute("DELETE FROM task_updates WHERE task_id = ?1", params![id])?;
+                    conn.execute("DELETE FROM agent_runs WHERE task_id = ?1", params![id])?;
+                    conn.execute("DELETE FROM messages WHERE task_id = ?1", params![id])?;
+                }
+                // Delete deepest first to satisfy parent_id foreign keys.
+                removed.sort_by(|a, b| b.depth.cmp(&a.depth).then_with(|| b.id.cmp(&a.id)));
+                for t in &removed {
+                    conn.execute("DELETE FROM tasks WHERE id = ?1", params![t.id])?;
+                }
+            }
+
+            Ok(removed)
+        })
+    }
+
+    pub fn claim_task(&self, task_id: i64, agent_id: &str) -> Result<Value, CoreError> {
+        self.tx(|conn| {
+            let sql = format!(
+                "UPDATE tasks SET status='in_progress', owner_agent=?1, updated_at={NOW_SQL} \
+                 WHERE id=?2 AND status='open'"
+            );
+            let changed = conn.execute(&sql, params![agent_id, task_id])?;
+            let Some(task) = fetch_task(conn, task_id)? else {
+                return Ok(json!({"ok": false, "error": "task not found"}));
+            };
+            if changed == 0 {
+                let owner = task.owner_agent.as_deref().unwrap_or("None");
+                return Ok(json!({
+                    "ok": false,
+                    "error": format!("task is {}, owned by {}", task.status, owner),
+                    "task": task
+                }));
+            }
+            conn.execute(
+                "INSERT INTO agent_runs(task_id, agent_id) VALUES (?1,?2)",
+                params![task_id, agent_id],
+            )?;
+            Ok(json!({"ok": true, "task": task}))
+        })
+    }
+
+    pub fn post_update(
+        &self,
+        task_id: i64,
+        agent_id: &str,
+        summary: &str,
+        stage: Option<&str>,
+    ) -> Result<Value, CoreError> {
+        let limits = *self.limits;
+        self.tx(|conn| {
+            let Some(task) = fetch_task(conn, task_id)? else {
+                return Ok(json!({"ok": false, "error": "task not found"}));
+            };
+            if task.status != "in_progress" || task.owner_agent.as_deref() != Some(agent_id) {
+                return Ok(json!({
+                    "ok": false,
+                    "error": format!("task is {}; only the owner can post while in_progress", task.status)
+                }));
+            }
+            let run = fetch_running_run(conn, task_id, agent_id)?;
+            if let Some(ref r) = run {
+                if r.turns >= limits.max_turns {
+                    set_blocked_tx(
+                        conn,
+                        task_id,
+                        &format!("turn cap {} reached", limits.max_turns),
+                        "system",
+                    )?;
+                    return Ok(json!({
+                        "ok": false,
+                        "error": format!("turn cap {} reached; task blocked, wait for the user", limits.max_turns)
+                    }));
+                }
+            }
+            conn.execute(
+                "INSERT INTO task_updates(task_id, agent_id, stage, summary) VALUES (?1,?2,?3,?4)",
+                params![task_id, agent_id, stage, summary],
+            )?;
+            let upd_sql = format!("UPDATE tasks SET updated_at={NOW_SQL} WHERE id=?1");
+            conn.execute(&upd_sql, params![task_id])?;
+            let turns = if let Some(ref r) = run {
+                conn.execute("UPDATE agent_runs SET turns=turns+1 WHERE id=?1", params![r.id])?;
+                Some(r.turns + 1)
+            } else {
+                None
+            };
+            Ok(json!({
+                "ok": true,
+                "turns": turns,
+                "max_turns": limits.max_turns
+            }))
+        })
+    }
+
+    /// Agent asks the user something and pauses (task -> needs_input) until `Store::decide` is called.
+    pub fn request_input(
+        &self,
+        task_id: i64,
+        agent_id: &str,
+        question: &str,
+        options: Option<Vec<String>>,
+    ) -> Result<Value, CoreError> {
+        let opts = match options {
+            Some(v) if !v.is_empty() => v,
+            _ => vec![
+                "approve".to_string(),
+                "changes".to_string(),
+                "reject".to_string(),
+            ],
+        };
+        let opts_json = serde_json::to_string(&opts)?;
+        self.tx(|conn| {
+            let sql = format!(
+                "UPDATE tasks SET status='needs_input', pending_question=?1, pending_options=?2, \
+                 decision=NULL, decision_note=NULL, updated_at={NOW_SQL} \
+                 WHERE id=?3 AND owner_agent=?4 AND status='in_progress'"
+            );
+            let changed = conn.execute(&sql, params![question, opts_json, task_id, agent_id])?;
+            if changed == 0 {
+                return Ok(json!({
+                    "ok": false,
+                    "error": "task not found, not in_progress, or not yours"
+                }));
+            }
+            conn.execute(
+                "INSERT INTO task_updates(task_id, agent_id, stage, summary) VALUES (?1,?2,'needs_input',?3)",
+                params![task_id, agent_id, question],
+            )?;
+            Ok(json!({
+                "ok": true,
+                "status": "needs_input",
+                "next": "stop working; the user's decision will arrive via read_messages"
+            }))
+        })
+    }
+
+    pub fn block_task(
+        &self,
+        task_id: i64,
+        agent_id: &str,
+        reason: &str,
+    ) -> Result<Value, CoreError> {
+        self.tx(|conn| {
+            let task = fetch_task(conn, task_id)?;
+            match task {
+                Some(t)
+                    if t.owner_agent.as_deref() == Some(agent_id)
+                        && t.status == "in_progress" => {}
+                _ => {
+                    return Ok(json!({
+                        "ok": false,
+                        "error": "task not found, not in_progress, or not yours"
+                    }));
+                }
+            }
+            set_blocked_tx(conn, task_id, reason, agent_id)?;
+            Ok(json!({"ok": true, "status": "blocked"}))
+        })
+    }
+
+    /// User-only. Resolves a needs_input/blocked task and notifies the owner. Not exposed over MCP.
+    pub fn decide(
+        &self,
+        task_id: i64,
+        decision: &str,
+        note: Option<&str>,
+    ) -> Result<Value, CoreError> {
+        self.tx(|conn| {
+            let Some(task) = fetch_task(conn, task_id)? else {
+                return Ok(json!({"ok": false, "error": "task not found"}));
+            };
+            let new_status = match (task.status.as_str(), decision) {
+                ("needs_input", "approve") => Some("in_progress"),
+                ("needs_input", "changes") => Some("in_progress"),
+                ("needs_input", "reject") => Some("cancelled"),
+                ("blocked", "retry") => Some("in_progress"),
+                ("blocked", "skip") => Some("done"),
+                ("blocked", "abort") => Some("cancelled"),
+                _ => None,
+            };
+            let Some(new_status) = new_status else {
+                let valid: Vec<&str> = match task.status.as_str() {
+                    "needs_input" => vec!["approve", "changes", "reject"],
+                    "blocked" => vec!["abort", "retry", "skip"],
+                    _ => vec![],
+                };
+                return Ok(json!({
+                    "ok": false,
+                    "error": format!("task is {}; valid decisions: {:?}", task.status, valid)
+                }));
+            };
+            let summary = if decision == "skip" {
+                Some("skipped by user".to_string())
+            } else {
+                task.summary.clone()
+            };
+            let upd_sql = format!(
+                "UPDATE tasks SET status=?1, decision=?2, decision_note=?3, summary=?4, \
+                 pending_question=NULL, pending_options=NULL, updated_at={NOW_SQL} WHERE id=?5"
+            );
+            conn.execute(
+                &upd_sql,
+                params![new_status, decision, note, summary, task_id],
+            )?;
+            if decision == "retry" {
+                conn.execute(
+                    "UPDATE agent_runs SET turns=0, ping_pongs=0 WHERE task_id=?1 AND status='running'",
+                    params![task_id],
+                )?;
+            }
+            if TERMINAL.contains(&new_status) {
+                let end_sql = format!(
+                    "UPDATE agent_runs SET status=?1, ended_at={NOW_SQL} WHERE task_id=?2 AND status='running'"
+                );
+                conn.execute(&end_sql, params![new_status, task_id])?;
+            }
+            if let Some(ref owner) = task.owner_agent {
+                let body = match note {
+                    Some(n) if !n.is_empty() => {
+                        format!("DECISION on task {task_id}: {decision}. Note: {n}")
+                    }
+                    _ => format!("DECISION on task {task_id}: {decision}"),
+                };
+                conn.execute(
+                    "INSERT INTO messages(from_agent, to_agent, task_id, body) VALUES (?1,?2,?3,?4)",
+                    params![USER, owner, task_id, body],
+                )?;
+            }
+            let updated = fetch_task(conn, task_id)?;
+            Ok(json!({"ok": true, "task": updated}))
+        })
+    }
+
+    pub fn send_message(
+        &self,
+        from_agent: &str,
+        to_agent: &str,
+        message: &str,
+        task_id: Option<i64>,
+    ) -> Result<Value, CoreError> {
+        let limits = *self.limits;
+        self.tx(|conn| {
+            let human = from_agent == USER || to_agent == USER;
+            if let Some(tid) = task_id {
+                if !human {
+                    let max_pp: i64 = conn.query_row(
+                        "SELECT COALESCE(MAX(ping_pongs),0) FROM agent_runs WHERE task_id=?1 AND status='running'",
+                        params![tid],
+                        |row| row.get(0),
+                    )?;
+                    if max_pp >= limits.max_ping_pong {
+                        return Ok(json!({
+                            "ok": false,
+                            "error": format!("ping-pong cap {} reached; call request_input to ask the user", limits.max_ping_pong)
+                        }));
+                    }
+                }
+            }
+            conn.execute(
+                "INSERT INTO messages(from_agent, to_agent, task_id, body) VALUES (?1,?2,?3,?4)",
+                params![from_agent, to_agent, task_id, message],
+            )?;
+            let msg_id = conn.last_insert_rowid();
+            if let Some(tid) = task_id {
+                if !human {
+                    let reply_exists: Option<i64> = conn
+                        .query_row(
+                            "SELECT 1 FROM messages WHERE task_id=?1 AND from_agent=?2 AND to_agent=?3 AND id<?4 LIMIT 1",
+                            params![tid, to_agent, from_agent, msg_id],
+                            |row| row.get(0),
+                        )
+                        .optional()?;
+                    if reply_exists.is_some() {
+                        conn.execute(
+                            "UPDATE agent_runs SET ping_pongs=ping_pongs+1 WHERE task_id=?1 AND status='running'",
+                            params![tid],
+                        )?;
+                    }
+                }
+            }
+            Ok(json!({"ok": true, "message_id": msg_id}))
+        })
+    }
+
+    /// Returns unread messages and marks them read, atomically.
+    pub fn read_messages(&self, agent_id: &str) -> Result<Vec<Message>, CoreError> {
+        self.tx(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT * FROM messages WHERE to_agent=?1 AND read_at IS NULL ORDER BY id",
+            )?;
+            let rows = stmt
+                .query_map(params![agent_id], row_to_message)?
+                .collect::<Result<Vec<_>, _>>()?;
+            if let Some(last) = rows.last() {
+                let sql = format!(
+                    "UPDATE messages SET read_at={NOW_SQL} WHERE to_agent=?1 AND read_at IS NULL AND id<=?2"
+                );
+                conn.execute(&sql, params![agent_id, last.id])?;
+            }
+            Ok(rows)
+        })
+    }
+
+    pub fn mark_done(
+        &self,
+        task_id: i64,
+        agent_id: &str,
+        branch_name: &str,
+        summary: &str,
+    ) -> Result<Value, CoreError> {
+        self.tx(|conn| {
+            let unfinished: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM tasks WHERE parent_id=?1 AND status NOT IN ('done','cancelled')",
+                params![task_id],
+                |row| row.get(0),
+            )?;
+            if unfinished > 0 {
+                return Ok(json!({"ok": false, "error": "subtasks are still unfinished"}));
+            }
+            let upd_sql = format!(
+                "UPDATE tasks SET status='done', branch_name=?1, summary=?2, updated_at={NOW_SQL} \
+                 WHERE id=?3 AND owner_agent=?4 AND status='in_progress'"
+            );
+            let changed = conn.execute(&upd_sql, params![branch_name, summary, task_id, agent_id])?;
+            if changed == 0 {
+                return Ok(json!({
+                    "ok": false,
+                    "error": "task not found, not in_progress, or not owned by this agent"
+                }));
+            }
+            let end_sql = format!(
+                "UPDATE agent_runs SET status='done', ended_at={NOW_SQL} \
+                 WHERE task_id=?1 AND agent_id=?2 AND status='running'"
+            );
+            conn.execute(&end_sql, params![task_id, agent_id])?;
+            let task = fetch_task(conn, task_id)?;
+            Ok(json!({"ok": true, "task": task, "needs_review": true}))
+        })
+    }
+}
+
+fn fetch_task(conn: &Connection, task_id: i64) -> Result<Option<Task>, CoreError> {
+    conn.query_row(
+        "SELECT * FROM tasks WHERE id=?1",
+        params![task_id],
+        row_to_task,
+    )
+    .optional()
+    .map_err(CoreError::from)
+}
+
+fn fetch_running_run(
+    conn: &Connection,
+    task_id: i64,
+    agent_id: &str,
+) -> Result<Option<AgentRun>, CoreError> {
+    conn.query_row(
+        "SELECT * FROM agent_runs WHERE task_id=?1 AND agent_id=?2 AND status='running'",
+        params![task_id, agent_id],
+        row_to_agent_run,
+    )
+    .optional()
+    .map_err(CoreError::from)
+}
+
+fn set_blocked_tx(
+    conn: &Connection,
+    task_id: i64,
+    reason: &str,
+    agent_id: &str,
+) -> Result<(), CoreError> {
+    let options_json = serde_json::to_string(&["retry", "skip", "abort"])?;
+    let sql = format!(
+        "UPDATE tasks SET status='blocked', pending_question=?1, pending_options=?2, updated_at={NOW_SQL} WHERE id=?3"
+    );
+    conn.execute(&sql, params![reason, options_json, task_id])?;
+    conn.execute(
+        "INSERT INTO task_updates(task_id, agent_id, stage, summary) VALUES (?1,?2,'blocked',?3)",
+        params![task_id, agent_id, reason],
+    )?;
+    Ok(())
+}
+
+fn row_to_task(row: &Row<'_>) -> rusqlite::Result<Task> {
+    Ok(Task {
+        id: row.get("id")?,
+        parent_id: row.get("parent_id")?,
+        depth: row.get("depth")?,
+        title: row.get("title")?,
+        description: row.get("description")?,
+        status: row.get("status")?,
+        owner_agent: row.get("owner_agent")?,
+        branch_name: row.get("branch_name")?,
+        summary: row.get("summary")?,
+        pending_question: row.get("pending_question")?,
+        pending_options: row.get("pending_options")?,
+        decision: row.get("decision")?,
+        decision_note: row.get("decision_note")?,
+        created_at: row.get("created_at")?,
+        updated_at: row.get("updated_at")?,
+    })
+}
+
+fn row_to_message(row: &Row<'_>) -> rusqlite::Result<Message> {
+    Ok(Message {
+        id: row.get("id")?,
+        from_agent: row.get("from_agent")?,
+        to_agent: row.get("to_agent")?,
+        task_id: row.get("task_id")?,
+        body: row.get("body")?,
+        read_at: row.get("read_at")?,
+        created_at: row.get("created_at")?,
+    })
+}
+
+fn row_to_agent_run(row: &Row<'_>) -> rusqlite::Result<AgentRun> {
+    Ok(AgentRun {
+        id: row.get("id")?,
+        task_id: row.get("task_id")?,
+        agent_id: row.get("agent_id")?,
+        status: row.get("status")?,
+        turns: row.get("turns")?,
+        ping_pongs: row.get("ping_pongs")?,
+        started_at: row.get("started_at")?,
+        ended_at: row.get("ended_at")?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+    use std::sync::Barrier;
+    use std::thread;
+    use tempfile::TempDir;
+
+    fn test_store(limits: Limits) -> (TempDir, Store) {
+        let dir = TempDir::new().expect("tempdir");
+        let db_path = dir.path().join("test.db");
+        let store = Store::open_with_limits(&db_path, limits).expect("open store");
+        store.init().expect("init store");
+        (dir, store)
+    }
+
+    #[test]
+    fn concurrent_atomic_claims() {
+        let dir = TempDir::new().expect("tempdir");
+        let db_path = dir.path().join("race.db");
+        let admin = Store::open(&db_path).expect("open admin");
+        admin.init().expect("init admin");
+        for title in ["refactor parser", "write docs", "fix bug"] {
+            let res = admin.create_task(title, "", None).expect("create_task");
+            assert_eq!(res["ok"], true);
+        }
+
+        // Two separate connections racing via SQLite BEGIN IMMEDIATE + busy_timeout.
+        let s1 = Store::open(&db_path).expect("open s1");
+        let s2 = Store::open(&db_path).expect("open s2");
+        let barrier = Arc::new(Barrier::new(2));
+
+        let b1 = Arc::clone(&barrier);
+        let h1 = thread::spawn(move || {
+            b1.wait();
+            let mut won = Vec::new();
+            for task in s1.list_tasks(Some("open"), None).expect("list") {
+                let r = s1.claim_task(task.id, "claude").expect("claim");
+                if r["ok"] == true {
+                    won.push(task.id);
+                    let up = s1
+                        .post_update(task.id, "claude", "claude started", None)
+                        .expect("post_update");
+                    assert_eq!(up["ok"], true);
+                }
+            }
+            won
+        });
+
+        let b2 = Arc::clone(&barrier);
+        let h2 = thread::spawn(move || {
+            b2.wait();
+            let mut won = Vec::new();
+            for task in s2.list_tasks(Some("open"), None).expect("list") {
+                let r = s2.claim_task(task.id, "antigravity").expect("claim");
+                if r["ok"] == true {
+                    won.push(task.id);
+                    let up = s2
+                        .post_update(task.id, "antigravity", "antigravity started", None)
+                        .expect("post_update");
+                    assert_eq!(up["ok"], true);
+                }
+            }
+            won
+        });
+
+        let a: HashSet<i64> = h1.join().expect("join 1").into_iter().collect();
+        let b: HashSet<i64> = h2.join().expect("join 2").into_iter().collect();
+        assert!(a.is_disjoint(&b), "DOUBLE CLAIM: {:?} & {:?}", a, b);
+        let union: HashSet<i64> = a.union(&b).copied().collect();
+        let expected: HashSet<i64> = [1, 2, 3].into_iter().collect();
+        assert_eq!(union, expected, "unclaimed tasks: {:?}", union);
+    }
+
+    #[test]
+    fn messaging_and_atomic_mark_read() {
+        let (_dir, store) = test_store(Limits::default());
+        let r1 = store
+            .send_message("claude", "antigravity", "hi from claude", None)
+            .expect("send 1");
+        let r2 = store
+            .send_message("antigravity", "claude", "hi from antigravity", None)
+            .expect("send 2");
+        assert_eq!(r1["ok"], true);
+        assert_eq!(r2["ok"], true);
+
+        let msgs_c = store.read_messages("claude").expect("read claude");
+        assert_eq!(msgs_c.len(), 1);
+        assert_eq!(msgs_c[0].from_agent, "antigravity");
+        assert!(msgs_c[0].read_at.is_none());
+        assert!(store
+            .read_messages("claude")
+            .expect("read claude again")
+            .is_empty());
+
+        let msgs_a = store.read_messages("antigravity").expect("read agy");
+        assert_eq!(msgs_a.len(), 1);
+        assert_eq!(msgs_a[0].from_agent, "claude");
+        assert!(store
+            .read_messages("antigravity")
+            .expect("read agy again")
+            .is_empty());
+    }
+
+    #[test]
+    fn mark_done_ownership_and_no_reclaim() {
+        let (_dir, store) = test_store(Limits::default());
+        let tid = store
+            .create_task("refactor parser", "", None)
+            .expect("create")["task"]["id"]
+            .as_i64()
+            .unwrap();
+        assert_eq!(store.claim_task(tid, "claude").unwrap()["ok"], true);
+
+        let bad = store
+            .mark_done(tid, "antigravity", "x", "x")
+            .expect("bad mark_done");
+        assert_eq!(bad["ok"], false);
+
+        let good = store
+            .mark_done(tid, "claude", "agent/claude-1", "done")
+            .expect("good mark_done");
+        assert_eq!(good["ok"], true);
+        assert_eq!(good["needs_review"], true);
+        assert_eq!(good["task"]["status"], "done");
+
+        let dup = store
+            .claim_task(tid, "antigravity")
+            .expect("reclaim done task");
+        assert_eq!(dup["ok"], false);
+    }
+
+    #[test]
+    fn delegation_tree_caps_and_parent_completion() {
+        let limits = Limits {
+            max_turns: 2,
+            max_ping_pong: 2,
+            max_depth: 2,
+            max_children: 2,
+        };
+        let (_dir, store) = test_store(limits);
+
+        let root_id = store.create_task("big goal", "", None).unwrap()["task"]["id"]
+            .as_i64()
+            .unwrap();
+        let k0 = store
+            .create_task("sub0", "", Some(root_id))
+            .unwrap()["task"]["id"]
+            .as_i64()
+            .unwrap();
+        let k1 = store
+            .create_task("sub1", "", Some(root_id))
+            .unwrap()["task"]["id"]
+            .as_i64()
+            .unwrap();
+
+        let over_child = store.create_task("sub3", "", Some(root_id)).unwrap();
+        assert_eq!(over_child["ok"], false, "child cap not enforced");
+
+        let g1_res = store.create_task("grandchild", "", Some(k0)).unwrap();
+        assert_eq!(g1_res["ok"], true);
+        assert_eq!(g1_res["task"]["depth"], 2);
+        let g1_id = g1_res["task"]["id"].as_i64().unwrap();
+
+        let over_depth = store.create_task("too deep", "", Some(g1_id)).unwrap();
+        assert_eq!(over_depth["ok"], false, "depth cap not enforced");
+
+        // Abort k1 so only k0/g1 remain live
+        store.claim_task(k1, "antigravity").unwrap();
+        store.block_task(k1, "antigravity", "tests failed").unwrap();
+        store.decide(k1, "abort", None).unwrap();
+
+        store.claim_task(root_id, "claude").unwrap();
+        assert_eq!(
+            store
+                .mark_done(root_id, "claude", "agent/claude-1", "x")
+                .unwrap()["ok"],
+            false,
+            "parent finished with live children"
+        );
+
+        store.claim_task(k0, "claude").unwrap();
+        store.claim_task(g1_id, "local").unwrap();
+        assert_eq!(
+            store.mark_done(g1_id, "local", "b", "x").unwrap()["ok"],
+            true
+        );
+        assert_eq!(store.mark_done(k0, "claude", "b", "x").unwrap()["ok"], true);
+        assert_eq!(
+            store
+                .mark_done(root_id, "claude", "agent/claude-1", "x")
+                .unwrap()["ok"],
+            true
+        );
+    }
+
+    #[test]
+    fn needs_input_gate_decide_and_user_message() {
+        let (_dir, store) = test_store(Limits::default());
+        let tid = store.create_task("goal", "", None).unwrap()["task"]["id"]
+            .as_i64()
+            .unwrap();
+        store.claim_task(tid, "claude").unwrap();
+
+        let req = store
+            .request_input(tid, "claude", "approve plan?", None)
+            .unwrap();
+        assert_eq!(req["ok"], true);
+        assert_eq!(req["status"], "needs_input");
+
+        let sneaky = store.post_update(tid, "claude", "sneaky", None).unwrap();
+        assert_eq!(sneaky["ok"], false, "agent kept working while gated");
+
+        let wrong_dec = store.decide(tid, "retry", None).unwrap();
+        assert_eq!(wrong_dec["ok"], false, "wrong decision accepted");
+
+        let approved = store.decide(tid, "approve", Some("go ahead")).unwrap();
+        assert_eq!(approved["ok"], true);
+        assert_eq!(approved["task"]["status"], "in_progress");
+
+        let msgs = store.read_messages("claude").unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].from_agent, "user");
+        assert!(msgs[0].body.contains("approve"));
+        assert!(msgs[0].body.contains("go ahead"));
+
+        // Also verify changes and reject
+        store
+            .request_input(tid, "claude", "second check?", Some(vec!["approve".into(), "changes".into(), "reject".into()]))
+            .unwrap();
+        let changes = store.decide(tid, "changes", Some("tweak it")).unwrap();
+        assert_eq!(changes["task"]["status"], "in_progress");
+
+        store
+            .request_input(tid, "claude", "final?", None)
+            .unwrap();
+        let rejected = store.decide(tid, "reject", None).unwrap();
+        assert_eq!(rejected["task"]["status"], "cancelled");
+    }
+
+    #[test]
+    fn turn_cap_blocked_and_retry_resets_budget() {
+        let limits = Limits {
+            max_turns: 2,
+            max_ping_pong: 2,
+            max_depth: 2,
+            max_children: 2,
+        };
+        let (_dir, store) = test_store(limits);
+        let tid = store.create_task("goal", "", None).unwrap()["task"]["id"]
+            .as_i64()
+            .unwrap();
+        store.claim_task(tid, "claude").unwrap();
+
+        assert_eq!(
+            store.post_update(tid, "claude", "a", Some("plan")).unwrap()["ok"],
+            true
+        );
+        assert_eq!(
+            store.post_update(tid, "claude", "b", Some("code")).unwrap()["ok"],
+            true
+        );
+
+        let capped = store.post_update(tid, "claude", "c", None).unwrap();
+        assert_eq!(capped["ok"], false);
+
+        let blocked = store.list_tasks(Some("blocked"), None).unwrap();
+        assert_eq!(blocked.len(), 1);
+        assert_eq!(blocked[0].id, tid);
+
+        let retried = store.decide(tid, "retry", None).unwrap();
+        assert_eq!(retried["ok"], true);
+        assert_eq!(retried["task"]["status"], "in_progress");
+
+        let again = store.post_update(tid, "claude", "again", None).unwrap();
+        assert_eq!(again["ok"], true, "retry did not reset turns");
+        assert_eq!(again["turns"], 1);
+    }
+
+    #[test]
+    fn block_task_and_abort_or_skip() {
+        let (_dir, store) = test_store(Limits::default());
+        let t1 = store.create_task("t1", "", None).unwrap()["task"]["id"]
+            .as_i64()
+            .unwrap();
+        let t2 = store.create_task("t2", "", None).unwrap()["task"]["id"]
+            .as_i64()
+            .unwrap();
+
+        store.claim_task(t1, "antigravity").unwrap();
+        let b1 = store
+            .block_task(t1, "antigravity", "tests failed")
+            .unwrap();
+        assert_eq!(b1["ok"], true);
+        assert_eq!(b1["status"], "blocked");
+        let a1 = store.decide(t1, "abort", None).unwrap();
+        assert_eq!(a1["task"]["status"], "cancelled");
+
+        store.claim_task(t2, "claude").unwrap();
+        store.block_task(t2, "claude", "flaky").unwrap();
+        let s2 = store.decide(t2, "skip", None).unwrap();
+        assert_eq!(s2["task"]["status"], "done");
+        assert_eq!(s2["task"]["summary"], "skipped by user");
+    }
+
+    #[test]
+    fn ping_pong_cap_blocks_agents_not_user() {
+        let limits = Limits {
+            max_turns: 10,
+            max_ping_pong: 2,
+            max_depth: 3,
+            max_children: 6,
+        };
+        let (_dir, store) = test_store(limits);
+        let tid = store.create_task("pp", "", None).unwrap()["task"]["id"]
+            .as_i64()
+            .unwrap();
+        store.claim_task(tid, "a").unwrap();
+
+        let mut results = Vec::new();
+        for i in 0..6 {
+            results.push(
+                store
+                    .send_message("a", "b", &format!("q{i}"), Some(tid))
+                    .unwrap()["ok"]
+                    .as_bool()
+                    .unwrap(),
+            );
+            results.push(
+                store
+                    .send_message("b", "a", &format!("r{i}"), Some(tid))
+                    .unwrap()["ok"]
+                    .as_bool()
+                    .unwrap(),
+            );
+        }
+        assert!(results.contains(&false), "ping-pong cap never triggered");
+
+        let user_msg = store
+            .send_message("user", "a", "still allowed", Some(tid))
+            .unwrap();
+        assert_eq!(
+            user_msg["ok"], true,
+            "user should not be blocked by ping-pong cap"
+        );
+    }
+
+    #[test]
+    fn power_mode_get_set_and_validation() {
+        let (_dir, store) = test_store(Limits::default());
+        assert_eq!(store.get_power_mode().unwrap(), "normal");
+        assert_eq!(store.set_power_mode("low_power").unwrap(), "low_power");
+        assert_eq!(store.get_power_mode().unwrap(), "low_power");
+        assert_eq!(store.set_power_mode("normal").unwrap(), "normal");
+        assert_eq!(store.get_power_mode().unwrap(), "normal");
+
+        let err = store.set_power_mode("turbo").unwrap_err();
+        assert!(matches!(err, CoreError::InvalidArgument(_)));
+    }
+
+    #[test]
+    fn delete_task_tree_removes_descendants() {
+        let (_dir, store) = test_store(Limits::default());
+        let root_id = store.create_task("root", "", None).unwrap()["task"]["id"]
+            .as_i64()
+            .unwrap();
+        let child_id = store
+            .create_task("child", "", Some(root_id))
+            .unwrap()["task"]["id"]
+            .as_i64()
+            .unwrap();
+        let grand_id = store
+            .create_task("grandchild", "", Some(child_id))
+            .unwrap()["task"]["id"]
+            .as_i64()
+            .unwrap();
+        store.claim_task(child_id, "claude").unwrap();
+        store
+            .post_update(child_id, "claude", "working", Some("code"))
+            .unwrap();
+
+        let removed = store.delete_task_tree(root_id).unwrap();
+        let removed_ids: Vec<i64> = removed.iter().map(|t| t.id).collect();
+        assert_eq!(removed.len(), 3);
+        assert!(removed_ids.contains(&root_id));
+        assert!(removed_ids.contains(&child_id));
+        assert!(removed_ids.contains(&grand_id));
+        assert!(store.list_tasks(None, None).unwrap().is_empty());
+    }
+}

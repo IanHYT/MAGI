@@ -1,0 +1,656 @@
+//! Backup Power failover router over free-tier OpenAI-compatible APIs (plus local Ollama).
+
+use std::path::Path;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use regex::RegexBuilder;
+use reqwest::header::HeaderMap;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+#[derive(Debug, thiserror::Error)]
+pub enum BackupPowerError {
+    #[error("all backup power providers failed: {0}")]
+    AllFailed(String),
+    #[error("HTTP {status}: {body}")]
+    HttpStatus { status: u16, body: String },
+    #[error("{0}")]
+    ParseError(String),
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("json error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("http client error: {0}")]
+    Reqwest(#[from] reqwest::Error),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Provider {
+    pub name: String,
+    pub base_url: String,
+    #[serde(default)]
+    pub api_key_env: String,
+    pub model: String,
+    #[serde(skip)]
+    pub cooldown_until: Option<Instant>,
+}
+
+impl Provider {
+    pub fn new(
+        name: impl Into<String>,
+        base_url: impl Into<String>,
+        api_key_env: impl Into<String>,
+        model: impl Into<String>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            base_url: base_url.into(),
+            api_key_env: api_key_env.into(),
+            model: model.into(),
+            cooldown_until: None,
+        }
+    }
+
+    pub fn api_key(&self) -> Option<String> {
+        if self.api_key_env.is_empty() {
+            return Some("ollama".to_string());
+        }
+        std::env::var(&self.api_key_env)
+            .ok()
+            .filter(|v| !v.is_empty())
+    }
+
+    pub fn configured(&self) -> bool {
+        self.api_key().is_some()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatMessage {
+    pub role: String,
+    pub content: String,
+}
+
+fn default_agent() -> String {
+    "claude".to_string()
+}
+
+fn default_strength() -> String {
+    "medium".to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Subtask {
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default = "default_agent")]
+    pub agent: String,
+    #[serde(default = "default_strength")]
+    pub strength: String,
+}
+
+pub fn default_providers() -> Vec<Provider> {
+    let ollama_model = std::env::var("OLLAMA_MODEL")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "qwen3.6:35b-a3b-coding".to_string());
+
+    vec![
+        Provider::new("ollama", "http://localhost:11434/v1", "", ollama_model),
+        Provider::new(
+            "groq",
+            "https://api.groq.com/openai/v1",
+            "GROQ_API_KEY",
+            "llama-3.3-70b-versatile",
+        ),
+        Provider::new(
+            "cerebras",
+            "https://api.cerebras.ai/v1",
+            "CEREBRAS_API_KEY",
+            "llama-3.3-70b",
+        ),
+        Provider::new(
+            "openrouter",
+            "https://openrouter.ai/api/v1",
+            "OPENROUTER_API_KEY",
+            "qwen/qwen3-coder:free",
+        ),
+        Provider::new(
+            "gemini",
+            "https://generativelanguage.googleapis.com/v1beta/openai/",
+            "GEMINI_API_KEY",
+            "gemini-2.5-flash",
+        ),
+    ]
+}
+
+/// Load `<repo>/.harness/backup_power.json` if present, else return `default_providers()`.
+pub fn load_providers(repo: Option<&Path>) -> Vec<Provider> {
+    if let Some(r) = repo {
+        let cfg = r.join(".harness").join("backup_power.json");
+        if cfg.exists() {
+            if let Ok(raw) = std::fs::read_to_string(&cfg) {
+                if let Ok(parsed) = serde_json::from_str::<Vec<Provider>>(&raw) {
+                    return parsed;
+                }
+            }
+        }
+    }
+    default_providers()
+}
+
+fn retry_after(headers: &HeaderMap, default_secs: f64) -> Duration {
+    if let Some(val) = headers.get("retry-after") {
+        if let Ok(s) = val.to_str() {
+            if let Ok(secs) = s.trim().parse::<f64>() {
+                return Duration::from_secs_f64(secs.max(1.0));
+            }
+        }
+    }
+    Duration::from_secs_f64(default_secs)
+}
+
+fn strip_think_tags(text: &str) -> String {
+    let think_re = RegexBuilder::new(r"<think>.*?</think>")
+        .dot_matches_new_line(true)
+        .case_insensitive(true)
+        .build()
+        .expect("valid think regex");
+    let without_closed = think_re.replace_all(text, "");
+    // Also strip an unclosed trailing <think> block if a reasoning model hit max_tokens mid-thought.
+    let open_re = RegexBuilder::new(r"<think>.*$")
+        .dot_matches_new_line(true)
+        .case_insensitive(true)
+        .build()
+        .expect("valid unclosed think regex");
+    open_re.replace_all(&without_closed, "").trim().to_string()
+}
+
+pub(crate) fn extract_json_array(text: &str) -> Result<Vec<Subtask>, BackupPowerError> {
+    let mut cleaned = strip_think_tags(text);
+    let fence_re = RegexBuilder::new(r"```(?:json)?\s*(.*?)```")
+        .dot_matches_new_line(true)
+        .case_insensitive(true)
+        .build()
+        .expect("valid fence regex");
+    if let Some(caps) = fence_re.captures(&cleaned) {
+        if let Some(inner) = caps.get(1) {
+            cleaned = inner.as_str().trim().to_string();
+        }
+    }
+
+    let parsed: Value = match serde_json::from_str(&cleaned) {
+        Ok(v) => v,
+        Err(_) => {
+            let arr_re = RegexBuilder::new(r"\[.*\]")
+                .dot_matches_new_line(true)
+                .build()
+                .expect("valid array regex");
+            let m = arr_re.find(&cleaned).ok_or_else(|| {
+                let preview: String = text.chars().take(200).collect();
+                BackupPowerError::ParseError(format!(
+                    "model did not return a JSON array: {preview}"
+                ))
+            })?;
+            serde_json::from_str(m.as_str()).map_err(|e| {
+                BackupPowerError::ParseError(format!("invalid JSON array from model: {e}"))
+            })?
+        }
+    };
+
+    let arr = parsed.as_array().ok_or_else(|| {
+        BackupPowerError::ParseError("expected JSON array from model".to_string())
+    })?;
+
+    if arr.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut out = Vec::new();
+    for item in arr.iter().take(5) {
+        if let Some(obj) = item.as_object() {
+            let title = obj
+                .get("title")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if !title.is_empty() {
+                let description = obj
+                    .get("description")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let raw_agent = obj
+                    .get("agent")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("claude")
+                    .trim()
+                    .to_lowercase();
+                let agent = match raw_agent.as_str() {
+                    "claude" | "antigravity" | "local" => raw_agent,
+                    "agy" | "gemini" => "antigravity".to_string(),
+                    "ollama" => "local".to_string(),
+                    _ => "claude".to_string(),
+                };
+                let raw_strength = obj
+                    .get("strength")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("medium")
+                    .trim()
+                    .to_lowercase();
+                let strength = match raw_strength.as_str() {
+                    "light" | "medium" | "heavy" => raw_strength,
+                    _ => "medium".to_string(),
+                };
+                out.push(Subtask {
+                    title,
+                    description,
+                    agent,
+                    strength,
+                });
+            }
+        }
+    }
+
+    if out.is_empty() {
+        let preview: String = text.chars().take(200).collect();
+        return Err(BackupPowerError::ParseError(format!(
+            "JSON array contained no valid subtasks: {preview}"
+        )));
+    }
+    Ok(out)
+}
+
+pub struct BackupPowerRouter {
+    providers: Mutex<Vec<Provider>>,
+    client: reqwest::Client,
+}
+
+impl BackupPowerRouter {
+    pub fn new(providers: Option<Vec<Provider>>) -> Self {
+        let list = providers.unwrap_or_else(|| load_providers(None));
+        let client = reqwest::Client::builder()
+            .build()
+            .expect("reqwest rustls client");
+        Self {
+            providers: Mutex::new(list),
+            client,
+        }
+    }
+
+    pub fn available(&self) -> Vec<(Provider, bool, f64)> {
+        let now = Instant::now();
+        let guard = self.providers.lock().expect("providers mutex poisoned");
+        guard
+            .iter()
+            .map(|p| {
+                let cd = p
+                    .cooldown_until
+                    .and_then(|until| until.checked_duration_since(now))
+                    .map(|d| d.as_secs_f64())
+                    .unwrap_or(0.0);
+                (p.clone(), p.configured(), cd)
+            })
+            .collect()
+    }
+
+    pub async fn chat(
+        &self,
+        messages: &[ChatMessage],
+        system: Option<&str>,
+        max_tokens: u32,
+        timeout: Duration,
+    ) -> Result<(String, String), BackupPowerError> {
+        let mut full_messages = Vec::with_capacity(messages.len() + 1);
+        if let Some(sys) = system {
+            full_messages.push(ChatMessage {
+                role: "system".to_string(),
+                content: sys.to_string(),
+            });
+        }
+        full_messages.extend_from_slice(messages);
+
+        let len = {
+            let guard = self.providers.lock().expect("providers mutex poisoned");
+            guard.len()
+        };
+
+        let mut errors = Vec::new();
+
+        for idx in 0..len {
+            let provider = {
+                let guard = self.providers.lock().expect("providers mutex poisoned");
+                guard[idx].clone()
+            };
+
+            let Some(api_key) = provider.api_key() else {
+                errors.push(format!("{}: missing {}", provider.name, provider.api_key_env));
+                continue;
+            };
+
+            let now = Instant::now();
+            if let Some(until) = provider.cooldown_until {
+                if until > now {
+                    let left = (until - now).as_secs_f64();
+                    errors.push(format!("{}: cooldown ({left:.0}s left)", provider.name));
+                    continue;
+                }
+            }
+
+            let url = format!(
+                "{}/chat/completions",
+                provider.base_url.trim_end_matches('/')
+            );
+            let body = serde_json::json!({
+                "model": provider.model,
+                "messages": full_messages,
+                "max_tokens": max_tokens,
+            });
+
+            let resp_res = self
+                .client
+                .post(&url)
+                .bearer_auth(api_key)
+                .timeout(timeout)
+                .json(&body)
+                .send()
+                .await;
+
+            match resp_res {
+                Err(e) => {
+                    let mut guard = self.providers.lock().expect("providers mutex poisoned");
+                    guard[idx].cooldown_until = Some(Instant::now() + Duration::from_secs(60));
+                    let kind = if e.is_timeout() {
+                        "Timeout"
+                    } else if e.is_connect() {
+                        "ConnectionError"
+                    } else {
+                        "RequestError"
+                    };
+                    errors.push(format!("{}: {kind} (cooldown 60s)", provider.name));
+                }
+                Ok(resp) => {
+                    let status = resp.status();
+                    if status.as_u16() == 429 {
+                        let wait = retry_after(resp.headers(), 60.0);
+                        let mut guard = self.providers.lock().expect("providers mutex poisoned");
+                        guard[idx].cooldown_until = Some(Instant::now() + wait);
+                        errors.push(format!(
+                            "{}: 429 rate limited (cooldown {:.0}s)",
+                            provider.name,
+                            wait.as_secs_f64()
+                        ));
+                    } else if status.is_server_error() {
+                        let wait = retry_after(resp.headers(), 60.0);
+                        let mut guard = self.providers.lock().expect("providers mutex poisoned");
+                        guard[idx].cooldown_until = Some(Instant::now() + wait);
+                        errors.push(format!(
+                            "{}: HTTP {} (cooldown {:.0}s)",
+                            provider.name,
+                            status.as_u16(),
+                            wait.as_secs_f64()
+                        ));
+                    } else if !status.is_success() {
+                        let body = resp.text().await.unwrap_or_default();
+                        return Err(BackupPowerError::HttpStatus {
+                            status: status.as_u16(),
+                            body,
+                        });
+                    } else {
+                        let payload: Value = resp.json().await?;
+                        let raw = payload
+                            .get("choices")
+                            .and_then(|c| c.get(0))
+                            .and_then(|c| c.get("message"))
+                            .and_then(|m| m.get("content"))
+                            .and_then(|c| c.as_str())
+                            .unwrap_or("")
+                            .trim()
+                            .to_string();
+                        let stripped = strip_think_tags(&raw);
+                        let text = if stripped.is_empty() { raw } else { stripped };
+                        return Ok((provider.name, text));
+                    }
+                }
+            }
+        }
+
+        Err(BackupPowerError::AllFailed(errors.join("; ")))
+    }
+
+    pub async fn decompose(&self, goal: &str) -> Result<(String, Vec<Subtask>), BackupPowerError> {
+        let system = "You are BALTHASAR-1, the router for a multi-agent coding harness. \
+            If the user message is casual conversation, a greeting (e.g. 'what's up', 'hi', 'thanks'), \
+            or a simple question that needs NO code changes or subagents, reply ONLY with []. \
+            Otherwise, break the coding/build goal into at most 5 concrete subtasks and reply ONLY with a JSON array \
+            of objects having keys: 'title' (string), 'description' (string), \
+            'agent' ('claude', 'antigravity', or 'local'), and 'strength' ('light', 'medium', or 'heavy'). /no_think";
+        let messages = [ChatMessage {
+            role: "user".to_string(),
+            content: goal.to_string(),
+        }];
+        let (provider_name, text) = self
+            .chat(&messages, Some(system), 2048, Duration::from_secs(300))
+            .await?;
+        let subtasks = extract_json_array(&text)?;
+        Ok((provider_name, subtasks))
+    }
+
+    pub async fn summarize_diff(
+        &self,
+        stat: &str,
+        patch: &str,
+    ) -> Result<(String, String), BackupPowerError> {
+        let system = "Summarize this git diff concisely in plain text: key changes, risks, and anything needing review.";
+        let truncated_patch: String = patch.chars().take(6000).collect();
+        let body = format!("STAT:\n{stat}\n\nDIFF:\n{truncated_patch}");
+        let messages = [ChatMessage {
+            role: "user".to_string(),
+            content: body,
+        }];
+        self.chat(&messages, Some(system), 512, Duration::from_secs(60))
+            .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn spawn_mock_server<F>(handler: F) -> String
+    where
+        F: Fn(usize, String) -> (u16, Vec<(&'static str, String)>, String) + Send + Sync + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let count = Arc::new(AtomicUsize::new(0));
+        let handler = Arc::new(handler);
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let idx = count.fetch_add(1, Ordering::SeqCst);
+                let handler = Arc::clone(&handler);
+                tokio::spawn(async move {
+                    let mut buf = Vec::with_capacity(4096);
+                    let mut tmp = [0u8; 2048];
+                    let mut header_end = None;
+                    let mut content_len = 0usize;
+
+                    loop {
+                        let n = socket.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if header_end.is_none() {
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                let end = pos + 4;
+                                header_end = Some(end);
+                                let hdrs = String::from_utf8_lossy(&buf[..end]);
+                                for line in hdrs.lines() {
+                                    if let Some((k, v)) = line.split_once(':') {
+                                        if k.trim().eq_ignore_ascii_case("content-length") {
+                                            content_len = v.trim().parse().unwrap_or(0);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(end) = header_end {
+                            if buf.len() >= end + content_len {
+                                break;
+                            }
+                        }
+                    }
+
+                    let req = String::from_utf8_lossy(&buf).into_owned();
+                    let (status, headers, body) = handler(idx, req);
+                    let reason = match status {
+                        200 => "OK",
+                        429 => "Too Many Requests",
+                        500 => "Internal Server Error",
+                        _ => "Status",
+                    };
+                    let mut resp = format!(
+                        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+                        body.len()
+                    );
+                    for (k, v) in headers {
+                        resp.push_str(&format!("{k}: {v}\r\n"));
+                    }
+                    resp.push_str("\r\n");
+                    resp.push_str(&body);
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        format!("http://{addr}/v1")
+    }
+
+    #[tokio::test]
+    async fn test_failover_and_cooldown() {
+        let p1_calls = Arc::new(AtomicUsize::new(0));
+        let p1_calls_srv = Arc::clone(&p1_calls);
+        let url1 = spawn_mock_server(move |_, _| {
+            p1_calls_srv.fetch_add(1, Ordering::SeqCst);
+            (
+                429,
+                vec![("Retry-After", "45".to_string())],
+                r#"{"error":"rate limited"}"#.to_string(),
+            )
+        })
+        .await;
+
+        let p2_calls = Arc::new(AtomicUsize::new(0));
+        let p2_calls_srv = Arc::clone(&p2_calls);
+        let url2 = spawn_mock_server(move |_, _| {
+            p2_calls_srv.fetch_add(1, Ordering::SeqCst);
+            (
+                200,
+                vec![],
+                r#"{"choices":[{"message":{"content":"from p2"}}]}"#.to_string(),
+            )
+        })
+        .await;
+
+        let p1 = Provider::new("p1", url1, "", "m1");
+        let p2 = Provider::new("p2", url2, "", "m2");
+        let router = BackupPowerRouter::new(Some(vec![p1, p2]));
+
+        let msg = [ChatMessage {
+            role: "user".into(),
+            content: "hi".into(),
+        }];
+        let (who, text) = router
+            .chat(&msg, None, 128, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(who, "p2");
+        assert_eq!(text, "from p2");
+        assert_eq!(p1_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(p2_calls.load(Ordering::SeqCst), 1);
+
+        let avail = router.available();
+        assert!(avail[0].2 > 0.0, "p1 should be in cooldown");
+        assert_eq!(avail[1].2, 0.0, "p2 should have no cooldown");
+
+        // Second call must skip p1 while in cooldown.
+        let (who2, _) = router
+            .chat(&msg, None, 128, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(who2, "p2");
+        assert_eq!(p1_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(p2_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn test_decompose_fence_stripping_and_cap() {
+        let payload = serde_json::json!({
+            "choices": [{
+                "message": {
+                    "content": "```json\n[\
+                        {\"title\":\"t1\",\"description\":\"d1\"},\
+                        {\"title\":\"t2\",\"description\":\"d2\"},\
+                        {\"title\":\"t3\",\"description\":\"d3\"},\
+                        {\"title\":\"t4\",\"description\":\"d4\"},\
+                        {\"title\":\"t5\",\"description\":\"d5\"},\
+                        {\"title\":\"t6\",\"description\":\"d6\"}\
+                    ]\n```"
+                }
+            }]
+        })
+        .to_string();
+
+        let url = spawn_mock_server(move |_, _| (200, vec![], payload.clone())).await;
+        let p = Provider::new("p", url, "", "m");
+        let router = BackupPowerRouter::new(Some(vec![p]));
+
+        let (who, tasks) = router.decompose("build feature").await.unwrap();
+        assert_eq!(who, "p");
+        assert_eq!(tasks.len(), 5);
+        assert_eq!(
+            tasks[0],
+            Subtask {
+                title: "t1".into(),
+                description: "d1".into(),
+                agent: "claude".into(),
+                strength: "medium".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn test_extract_json_array_strips_think_tags() {
+        let raw = "<think>let me consider [option A] and [option B]</think>\n[{\"title\":\"a\",\"description\":\"b\",\"agent\":\"gemini\",\"strength\":\"heavy\"}]";
+        let tasks = extract_json_array(raw).unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(
+            tasks[0],
+            Subtask {
+                title: "a".into(),
+                description: "b".into(),
+                agent: "antigravity".into(),
+                strength: "heavy".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn test_extract_json_array_allows_empty_for_casual_chat() {
+        assert!(extract_json_array("[]").unwrap().is_empty());
+        assert!(extract_json_array("<think>just saying hi</think>\n[]").unwrap().is_empty());
+    }
+}

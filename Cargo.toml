@@ -1,0 +1,9 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/magi-core",
+    "crates/magi-git",
+    "crates/magi-runners",
+    "crates/magi-orchestrator",
+    "app/src-tauri",
+]
