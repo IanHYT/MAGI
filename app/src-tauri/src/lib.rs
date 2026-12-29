@@ -364,7 +364,12 @@ async fn run_codegraph_cmd(repo: PathBuf, action: &'static str) -> Result<String
             "codegraph"
         };
         let mut cmd = std::process::Command::new(exe);
-        cmd.arg(action).current_dir(&repo);
+        if action == "init" {
+            cmd.args(["init", "-y"]);
+        } else {
+            cmd.arg(action);
+        }
+        cmd.current_dir(&repo).stdin(std::process::Stdio::null());
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -405,7 +410,7 @@ fn spawn_codegraph_if_enabled(
     let action: &'static str = if repo.join(".codegraph").exists() {
         "sync"
     } else {
-        "index"
+        "init"
     };
     tauri::async_runtime::spawn(async move {
         match run_codegraph_cmd(repo.clone(), action).await {
@@ -1362,7 +1367,7 @@ async fn index_codegraph(app: AppHandle, state: State<'_, AppState>) -> Result<V
     let action: &'static str = if repo.join(".codegraph").exists() {
         "sync"
     } else {
-        "index"
+        "init"
     };
     let output = run_codegraph_cmd(repo.clone(), action).await?;
 

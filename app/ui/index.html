@@ -1292,6 +1292,7 @@
   #d-opts button.opt-ok:hover { background: var(--mint-ok); color: #000; }
   #d-opts button.opt-bad { border-color: var(--red); color: var(--red); }
   #d-opts button.opt-bad:hover { background: var(--red); color: #000; }
+  #d-opts button:disabled { opacity: 0.4; cursor: not-allowed; filter: grayscale(0.7); pointer-events: none; }
 
   #d-log {
     flex: 1;
@@ -1910,6 +1911,8 @@ function closeDrawer() {
 
 $('d-close').onclick = closeDrawer;
 
+const PENDING_OPT_TASKS = new Set();
+
 function refreshDrawer() {
   if (!drawerTarget) return;
   const metaEl = $('d-meta');
@@ -1924,13 +1927,14 @@ function refreshDrawer() {
     metaEl.innerHTML = '';
 
     const p = el.pending;
+    const busy = Boolean(el.optBusy || (el.taskId != null && PENDING_OPT_TASKS.has(el.taskId)));
     ctxEl.className = p ? (p.kind || 'warn') : '';
     ctxEl.textContent = p ? p.ask : 'Nothing needs you here. You can still message this agent.';
 
     optsEl.innerHTML = p
       ? p.options.map(o => {
           const cls = /^(Approve|Retry|Run Claude|approve|retry)$/i.test(o) ? 'opt-ok' : /^(Reject|Abort branch|reject|abort)$/i.test(o) ? 'opt-bad' : '';
-          return `<button data-opt="${escapeHtml(o)}" class="${cls}">${escapeHtml(o)}</button>`;
+          return `<button data-opt="${escapeHtml(o)}" class="${cls}"${busy ? ' disabled' : ''}>${escapeHtml(o)}</button>`;
         }).join('')
       : '';
 
@@ -2083,15 +2087,21 @@ $('d-opts').onclick = e => {
   if (opt && drawerTarget.kind === 'tree') {
     const el = drawerTarget.ref;
     if (!el.pending) return;
+    if (el.optBusy || (el.taskId != null && PENDING_OPT_TASKS.has(el.taskId))) return;
     const p = el.pending;
+    el.optBusy = true;
+    if (el.taskId != null) PENDING_OPT_TASKS.add(el.taskId);
+    $('d-opts').querySelectorAll('button').forEach(b => { b.disabled = true; });
+    e.target.textContent = 'Sending…';
     el.pending = null;
     el.say('you chose: ' + opt, 'you');
-    if (window.MAGI_BRIDGE.isTauri && el.taskId != null) {
-      Promise.resolve(p.resolve(opt)).catch(err => termLog('MAGI', 'IPC', 'action failed: ' + err, 'err'));
-    } else {
-      p.resolve(opt);
-    }
-    refreshDrawer();
+    Promise.resolve(p.resolve(opt))
+      .catch(err => termLog('MAGI', 'IPC', 'action failed: ' + err, 'err'))
+      .finally(() => {
+        el.optBusy = false;
+        if (el.taskId != null) PENDING_OPT_TASKS.delete(el.taskId);
+        refreshDrawer();
+      });
     return;
   }
 
