@@ -162,7 +162,10 @@ impl Orchestrator {
                                 .clone()
                                 .filter(|b| !b.trim().is_empty())
                                 .unwrap_or_else(|| format!("agent/claude-{}", sib.id));
-                            if self.wt.branch_exists(&cand).await {
+                            // A branch with nothing unmerged (a scout's) is older than the main one.
+                            if self.wt.branch_exists(&cand).await
+                                && !self.wt.diff(&cand, "HEAD").await?.1.trim().is_empty()
+                            {
                                 (self.say)(
                                     "info",
                                     &format!("antigravity task #{task_id} branching from {cand}"),
