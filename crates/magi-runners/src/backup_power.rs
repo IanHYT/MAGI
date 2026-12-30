@@ -274,6 +274,35 @@ pub fn ensure_test_suite_subtask(goal: &str, subtasks: &mut Vec<Subtask>) {
             kind: String::new(),
         });
     }
+    add_hard_testing(goal, subtasks);
+}
+
+/// A big build also gets agents whose only job is to break it. Small ones keep the single test step.
+fn add_hard_testing(goal: &str, subtasks: &mut Vec<Subtask>) {
+    let builds: Vec<&Subtask> = subtasks.iter().filter(|s| s.agent == "claude" && !is_scout(&s.title)).collect();
+    if builds.len() < 2 && !builds.iter().any(|s| s.strength == "heavy") {
+        return;
+    }
+    let jobs = [
+        ("Stress test the build", "load and concurrency: large inputs, thousands of records, rapid repeated and simultaneous actions, restarts in the middle of work"),
+        ("Hunt edge cases", "edge cases: empty, huge, unicode and malformed input, out-of-order and duplicate actions, missing or corrupted data, every error path"),
+    ];
+    for (title, focus) in jobs {
+        // Six is the store's cap on subtasks per goal.
+        if subtasks.len() >= 6 {
+            break;
+        }
+        subtasks.push(Subtask {
+            title: title.to_string(),
+            description: format!(
+                "Try to break what was built for: {goal}\nFocus on {focus}. Write your tests in a new file of your own, fix the bugs they expose, and report each one with how to reproduce it."
+            ),
+            agent: "antigravity".to_string(),
+            strength: "medium".to_string(),
+            why: "big build, so it is attacked as well as tested".to_string(),
+            kind: "test".to_string(),
+        });
+    }
 }
 
 pub fn extract_json_array(text: &str) -> Result<Vec<Subtask>, BackupPowerError> {
@@ -859,7 +888,8 @@ mod tests {
 
         let (who, _, tasks) = router.decompose("build feature", "").await.unwrap();
         assert_eq!(who, "p");
-        assert_eq!(tasks.len(), 5);
+        // Four builds and a test step, plus one attacker: six is the store's cap.
+        assert_eq!(tasks.len(), 6);
         assert_eq!(
             tasks[0],
             Subtask {
@@ -913,6 +943,24 @@ mod tests {
         assert_eq!(tasks.len(), 2);
         assert_eq!(tasks[1].agent, "antigravity");
         assert!(tasks[1].title.to_lowercase().contains("test suite"));
+    }
+
+    #[test]
+    fn only_big_builds_get_extra_attackers() {
+        let build = |strength: &str| Subtask {
+            title: "Build it".into(),
+            description: String::new(),
+            agent: "claude".into(),
+            strength: strength.into(),
+            why: String::new(),
+            kind: String::new(),
+        };
+        let mut small = vec![build("medium")];
+        ensure_test_suite_subtask("calculator", &mut small);
+        assert_eq!(small.len(), 2);
+        let mut big = vec![build("heavy"), build("heavy")];
+        ensure_test_suite_subtask("notes app", &mut big);
+        assert_eq!(big.len(), 5);
     }
 
     #[test]
