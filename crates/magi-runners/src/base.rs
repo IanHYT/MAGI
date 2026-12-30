@@ -149,6 +149,10 @@ where
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()?;
+    let label = Path::new(program).file_stem().and_then(|s| s.to_str()).unwrap_or("process");
+    let mut trace = crate::trace::Trace::open(label);
+    trace.write("command", serde_json::json!({ "argv": cmd, "cwd": cwd, "stdin": stdin_text }));
+
     // Declared after `child` so it drops first, while the tree is still intact.
     let mut tree = TreeGuard(child.id());
 
@@ -188,6 +192,7 @@ where
                 line_buf.pop();
             }
             let line = String::from_utf8_lossy(&line_buf);
+            trace.write("stdout", Value::String(line.to_string()));
             on_line(&line);
         }
         Ok::<(), std::io::Error>(())
@@ -223,6 +228,10 @@ where
         _ => Vec::new(),
     };
     let stderr_str = String::from_utf8_lossy(&err_bytes).into_owned();
+    trace.write(
+        "exit",
+        serde_json::json!({ "code": status.and_then(|s| s.code()), "timed_out": timed_out, "stderr": stderr_str }),
+    );
     Ok((status.and_then(|s| s.code()), timed_out, stderr_str))
 }
 

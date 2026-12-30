@@ -433,11 +433,26 @@ impl BackupPowerRouter {
                     serde_json::json!({ "num_ctx": OLLAMA_NUM_CTX, "num_predict": max_tokens });
             }
 
+            // A traced run also records the local model's reasoning, so ask for it unless a caller said no.
+            if crate::trace::enabled() && think.is_none() && native.is_some() {
+                body["think"] = serde_json::json!(true);
+                body["options"]["num_predict"] = serde_json::json!(max_tokens.max(8192));
+                if let Some(sys) = body["messages"][0]["content"].as_str() {
+                    body["messages"][0]["content"] = serde_json::json!(sys.replace("/no_think", ""));
+                }
+            }
+            let mut trace = crate::trace::Trace::open(&format!("llm-{}", provider.name));
+            trace.write(
+                "request",
+                serde_json::json!({ "provider": provider.name, "url": url, "body": body, "skipped_before": errors }),
+            );
+
             let resp_res = self
                 .client
                 .post(&url)
                 .bearer_auth(api_key)
-                .timeout(timeout)
+                // Thinking makes a large local model much slower; don't fail over because of the logging.
+                .timeout(if crate::trace::enabled() { timeout.max(Duration::from_secs(1200)) } else { timeout })
                 .json(&body)
                 .send()
                 .await;
@@ -454,9 +469,13 @@ impl BackupPowerRouter {
                         "RequestError"
                     };
                     errors.push(format!("{}: {kind} (cooldown 60s)", provider.name));
+                    trace.write("error", serde_json::json!(e.to_string()));
                 }
                 Ok(resp) => {
                     let status = resp.status();
+                    if !status.is_success() {
+                        trace.write("error", serde_json::json!({ "status": status.as_u16() }));
+                    }
                     if status.as_u16() == 429 {
                         let wait = retry_after(resp.headers(), 60.0);
                         let mut guard = self.providers.lock().expect("providers mutex poisoned");
@@ -484,6 +503,7 @@ impl BackupPowerRouter {
                         });
                     } else {
                         let payload: Value = resp.json().await?;
+                        trace.write("response", payload.clone());
                         let msg_obj = payload
                             .get("message")
                             .or_else(|| payload.pointer("/choices/0/message"));
