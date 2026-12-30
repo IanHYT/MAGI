@@ -100,6 +100,17 @@ impl Runner for AntigravityRunner {
         let mut res = RunResult::default();
         let mut lines: Vec<String> = Vec::new();
 
+        let marker = prompt.lines().next().unwrap_or(prompt).to_string();
+        let journal = tokio::spawn(crate::journal::follow(marker, cwd.to_path_buf(), std::time::SystemTime::now(), on_event.clone()));
+        // Stops the follower however this run ends, including being killed.
+        struct Stop(tokio::task::AbortHandle);
+        impl Drop for Stop {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+        let _journal = Stop(journal.abort_handle());
+
         let (returncode, timed_out, stderr) =
             stream_process(&cmd, cwd, None, timeout, |line| {
                 lines.push(line.to_string());

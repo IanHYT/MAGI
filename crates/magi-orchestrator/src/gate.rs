@@ -10,7 +10,8 @@ use tokio::process::Command;
 const LIMIT: Duration = Duration::from_secs(600);
 
 /// Every reason `dir` (an agent's worktree) may not be merged. Empty means it may.
-pub(crate) async fn check(dir: &Path, repo: &Path, patch: &str, test_cmd: Option<&str>) -> Vec<String> {
+/// `ran` hears about each command, so the tree can show the tests stage.
+pub(crate) async fn check(dir: &Path, repo: &Path, patch: &str, test_cmd: Option<&str>, ran: &(dyn Fn(&str, bool) + Sync)) -> Vec<String> {
     // Read from the main repo, so an agent cannot loosen the rules from its own branch.
     let (rules, broken) = match magi_core::rules::load(repo) {
         Ok(rules) => (rules.into_iter().filter(|r| r.approved).collect(), None),
@@ -28,7 +29,9 @@ pub(crate) async fn check(dir: &Path, repo: &Path, patch: &str, test_cmd: Option
     let mut commands = project_commands(dir, &files, test_cmd);
     commands.extend(rules.iter().filter_map(|r| r.run.clone()));
     for cmd in commands {
-        if let Some(output) = failure(&cmd, dir).await {
+        let failed = failure(&cmd, dir).await;
+        ran(&cmd, failed.is_none());
+        if let Some(output) = failed {
             if failure(&cmd, repo).await.is_none() {
                 problems.push(format!("`{cmd}` fails:\n{output}"));
             }
@@ -171,7 +174,7 @@ mod tests {
         std::fs::write(dir.path().join("a.html"), "<p>\n<script>\nfunction (\n</script>").unwrap();
         std::fs::write(dir.path().join("ok.js"), "const a = 1;\n").unwrap();
         let patch = "+++ b/a.html\n+function (\n+++ b/ok.js\n+  debugger;\n";
-        let problems = check(dir.path(), dir.path(), patch, None).await;
+        let problems = check(dir.path(), dir.path(), patch, None, &|_, _| {}).await;
         assert_eq!(problems.len(), 2, "{problems:?}");
         assert!(problems[0].contains("debugger"));
         assert!(problems[1].starts_with("a.html: syntax error"));
@@ -183,7 +186,7 @@ mod tests {
         let rule = |forbid: &str, approved| Rule { text: forbid.into(), forbid: Some(forbid.into()), run: None, added: "2026-12-30".into(), by: "you".into(), approved };
         magi_core::rules::save(dir.path(), &[rule("innerHTML", true), rule("eval(", false)]).unwrap();
         let patch = "+++ b/a.ts\n+x.innerHTML = eval(y)\n+++ b/magi-rules.json\n+[]\n";
-        let problems = check(dir.path(), dir.path(), patch, None).await;
+        let problems = check(dir.path(), dir.path(), patch, None, &|_, _| {}).await;
         assert_eq!(problems.len(), 2, "{problems:?}");
         assert!(problems[0].contains("guardrail \"innerHTML\""));
         assert!(problems[1].contains("only the human"));

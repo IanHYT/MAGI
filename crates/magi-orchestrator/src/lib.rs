@@ -241,6 +241,17 @@ impl Orchestrator {
             );
             prompt.push_str(&format!("- Project guardrail: {} ({how}).\n", rule.text));
         }
+        // What the scouts found, unless the plan was already written from it.
+        if !claimed_task.description.contains("Scout report:") {
+            if let Some(pid) = claimed_task.parent_id {
+                for scout in self.store.list_tasks(None, Some(pid))? {
+                    if scout.id != task_id && magi_runners::is_scout(&scout.title) && scout.status == "done" {
+                        let report = scout.summary.unwrap_or_default();
+                        prompt.push_str(&format!("\nScout report:\n{report}\n"));
+                    }
+                }
+            }
+        }
         // Overrides typed at plan approval (or before launch) go straight into the first prompt.
         let notes = self.store.take_user_notes(agent, task_id)?;
         if !notes.is_empty() {
@@ -256,7 +267,11 @@ impl Orchestrator {
             let line = if use_claude_describe {
                 magi_runners::claude::describe(ev)
             } else {
-                None
+                match ev["type"].as_str() {
+                    Some("magi_step") => ev["text"].as_str().map(String::from),
+                    Some("magi_plan") => Some(format!("PLAN {}", ev["steps"])),
+                    _ => None,
+                }
             };
             if let Some(line) = line {
                 (say_ev)("agent", &format!("{agent_label}> {line}"));
@@ -371,7 +386,9 @@ impl Orchestrator {
                 let branch = task.branch_name.as_deref().unwrap_or("");
                 let _ = self.wt.commit_if_dirty(&wt, &format!("chore(magi): auto-commit task #{task_id} ({agent})")).await;
                 let (_, patch) = self.wt.diff(branch, "HEAD").await?;
-                let problems = gate::check(&wt.path, &self.repo, &patch, self.test_cmd.as_deref()).await;
+                (self.say)("info", &format!("review: {}", task.summary.as_deref().unwrap_or("")));
+                let ran = |cmd: &str, ok: bool| (self.say)(if ok { "info" } else { "err" }, &format!("tests ({cmd}) exit {}", u8::from(!ok)));
+                let problems = gate::check(&wt.path, &self.repo, &patch, self.test_cmd.as_deref(), &ran).await;
                 if problems.is_empty() {
                     break;
                 }
@@ -476,7 +493,7 @@ impl Orchestrator {
             }
         }
 
-        let prompt = format!("decision {options:?} [optional note after ':'] > ");
+        let prompt = format!("{question}\ndecision {options:?} [optional note after ':'] > ");
         loop {
             let raw = (self.ask)(prompt.clone()).await;
             if let Some(answer) = parse_answer(raw.trim(), &options) {
@@ -626,6 +643,7 @@ fn build_task_prompt(
          - Call post_update(stage=...) when you start each stage (plan, code, test). You have at most {max_turns} updates.\n\
          - The merge is refused if changed code has syntax errors, breaks the tests or lint, or adds debugger, .only or .skip. Run the tests before finishing.\n\
          - If you need approval or a decision from the human, call request_input and STOP.\n\
+         - Before a choice that is expensive to undo (storage or file format, database schema, public API, new dependency or framework), call request_input with 2 to 4 options, each a short line with its trade-off, and STOP.\n\
          - If something fails and you cannot fix it, call block_task and STOP.\n\
          - When finished: `git add -A && git commit -m \"<message>\"`, then call mark_done with branch_name=\"{branch}\" and a short summary.\n\
          - If you get an error saying a cap was reached, stop immediately and wait for the user.\n"

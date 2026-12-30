@@ -944,6 +944,14 @@
     min-width: 0;
   }
   #canvas > * { zoom: var(--tree-zoom, 1); }
+  .tree-steps { margin: 4px 0 0 10px; border-left: 2px solid currentColor; font-size: 10px; max-width: 240px; }
+  .tree.collapsed .tree-steps, .tree-steps:empty { display: none; }
+  .step { position: relative; padding: 2px 0 2px 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .step::before { content: ''; position: absolute; left: 0; top: 50%; width: 10px; border-top: 1px solid currentColor; }
+  .step small { opacity: .6; }
+  .step.done, .step.now { color: var(--mint); }
+  .step.now { font-weight: bold; }
+  .step.todo { opacity: .6; }
   .zoom-ctl { white-space: nowrap; margin-right: 10px; }
   .zoom-ctl button, #guardrails button, #guardrails input, #guardrails select { background: transparent; border: 1px solid currentColor; color: inherit; font: inherit; padding: 2px 8px; }
   .zoom-ctl button, #guardrails button { cursor: pointer; }
@@ -2624,7 +2632,9 @@ function refreshDrawer() {
       optsEl.innerHTML = `<button data-escalate="haiku" class="${el.truncated ? 'opt-ok' : ''}"${el.escalateBusy ? ' disabled' : ''}>${el.escalateBusy ? 'Escalating…' : 'Escalate to Haiku'}</button>`;
     } else {
       ctxEl.className = p ? (p.kind || 'warn') : '';
-      ctxEl.textContent = p ? p.ask : 'Nothing needs you here. You can still message this agent.';
+      const found = el.taskData?.summary;
+      ctxEl.textContent = p ? p.ask : found ? `WHAT THE AGENT REPORTED\n${found}` : 'Nothing needs you here. You can still message this agent.';
+      ctxEl.style.whiteSpace = 'pre-wrap';
 
       optsEl.innerHTML = p
         ? p.options.map(o => {
@@ -4597,7 +4607,8 @@ async function launchTask(withFail) {
 // ==================== TAURI LIVE EVENT SUBSCRIPTIONS ====================
 window.MAGI_BRIDGE.onEvent('magi://log', (payload) => {
   if (!payload) return;
-  termLog(payload.agent || 'SYSTEM', payload.title || '', payload.msg || '', payload.lvl || '');
+  const isPlan = AGENT_PLAN.test(payload.msg || '');
+  termLog(payload.agent || 'SYSTEM', payload.title || '', isPlan ? 'updated its plan' : payload.msg || '', payload.lvl || '');
   if (payload.agent === 'GRAPH' && payload.lvl === 'ok') cgRefresh();
   let tid = payload.task_id;
   if (tid == null && typeof payload.title === 'string') {
@@ -4613,7 +4624,7 @@ window.MAGI_BRIDGE.onEvent('magi://log', (payload) => {
     const doneOrStopped = /task finished|task failed|Denied by user|KILLED task tree/i.test(msg);
     const now = Date.now();
     LIVE_ACTIVITY.set(id, {
-      text: msg,
+      text: isPlan ? (prev?.text || 'planning') : msg,
       startedAt: prev ? prev.startedAt : now,
       lastEventAt: now,
       lvl,
@@ -4676,14 +4687,16 @@ function updateTreeActivityDom(tid) {
   const box = tree.querySelector('.tree-activity');
   if (!box) return;
   const isStuck = Boolean(act.stuck && act.running && !LIVE_PROMPTS.has(tid));
+  const steps = tree.querySelector('.tree-steps');
+  if (steps) steps.innerHTML = stepsHtml(tid);
   box.className = 'tree-activity' + ((act.lvl === 'err' || isStuck) ? ' err' : act.lvl === 'warn' ? ' warn' : act.running ? ' running' : '');
   tree.classList.toggle('alert-r', isStuck || tree.dataset.taskStatus === 'blocked' || tree.dataset.taskStatus === 'cancelled');
   const stateEl = box.querySelector('.tree-act-state');
   const txtEl = box.querySelector('.tree-activity-text');
   const elEl = box.querySelector('.tree-elapsed');
-  if (stateEl) stateEl.textContent = isStuck ? 'STUCK?' : act.lvl === 'err' ? 'ERROR' : act.lvl === 'warn' ? 'WAITING' : act.running ? 'ACTIVE' : 'IDLE';
+  if (stateEl) stateEl.textContent = isStuck ? (act.stuck.startsWith('repeat') ? 'LOOPING?' : 'STUCK?') : act.lvl === 'err' ? 'ERROR' : act.lvl === 'warn' ? 'WAITING' : act.running ? 'ACTIVE' : 'IDLE';
   if (txtEl) {
-    const t = isStuck ? `no output for ${fmtElapsed(Date.now() - (act.lastEventAt || act.startedAt))} — click ✕ to kill` : act.text;
+    const t = isStuck ? `${act.stuck} — click ✕ to kill` : act.text;
     txtEl.textContent = t;
     txtEl.title = t;
   }
@@ -4695,15 +4708,9 @@ setInterval(() => {
   for (const [tid, act] of LIVE_ACTIVITY.entries()) {
     if (!act.running) continue;
     const last = act.lastEventAt || act.startedAt;
-    // Antigravity reports nothing while it works, so silence only means something once it nears its time limit.
-    const quiet = LIVE_TASKS.find(t => t.id === tid)?.owner_agent === 'antigravity' ? 600000 : 45000;
-    const shouldStick = !LIVE_PROMPTS.has(tid) && (now - last) >= quiet;
-    if (shouldStick && !act.stuck) {
-      act.stuck = true;
-      updateTreeActivityDom(tid);
-      continue;
-    }
-    if (act.stuck) {
+    const reason = LIVE_PROMPTS.has(tid) ? '' : stuckReason(tid, now - last);
+    if (reason || act.stuck) {
+      act.stuck = reason;
       updateTreeActivityDom(tid);
       continue;
     }
@@ -4711,6 +4718,15 @@ setInterval(() => {
     if (el) el.textContent = fmtElapsed(now - act.startedAt);
   }
 }, 1000);
+
+// Silence alone is weak evidence: a test run is quiet for minutes, and a looping agent is noisy.
+function stuckReason(tid, quietFor) {
+  const did = agentLines(tid).filter(l => !AGENT_PLAN.test(l.msg)).slice(-8).map(l => l.msg.replace(AGENT_LINE, ''));
+  const repeated = did.find(m => did.filter(x => x === m).length >= 5);
+  if (repeated) return `repeating itself: ${repeated}`;
+  const inCommand = /^(running:|tool:Bash|Bash\b)/.test(did.at(-1) || '');
+  return quietFor >= (inCommand ? 600000 : 240000) ? `nothing new for ${fmtElapsed(quietFor)}` : '';
+}
 
 function normalizeDecision(opt, status) {
   const s = String(opt || '').trim().toLowerCase();
@@ -4735,6 +4751,32 @@ function normalizeDecision(opt, status) {
   if (/^(reject|deny|cancel|abort)\b/.test(s)) return 'reject';
   if (/\bchanges\b/.test(s)) return 'changes';
   return 'approve';
+}
+
+const AGENT_LINE = /^(claude|antigravity)> /;
+const AGENT_PLAN = /^antigravity> PLAN /;
+const agentLines = id => getTaskLogs(id).filter(l => AGENT_LINE.test(l.msg));
+
+// What the agent is doing, as branches under its card: its own checklist, then its latest actions.
+function stepsHtml(taskId) {
+  const lines = agentLines(taskId);
+  let plan = [];
+  const planLine = lines.filter(l => AGENT_PLAN.test(l.msg)).at(-1);
+  if (planLine) {
+    try { plan = JSON.parse(planLine.msg.replace(AGENT_PLAN, '')); } catch (_) {}
+  }
+  const rows = plan.map(s => {
+    const status = String(s.status || '');
+    const [cls, mark] = /done|complete/i.test(status) ? ['done', '✓'] : /run|progress|active/i.test(status) ? ['now', '▶'] : ['todo', '○'];
+    return `<div class="step ${cls}">${mark} ${escapeHtml(String(s.title || ''))}</div>`;
+  });
+  const actions = lines.filter(l => !AGENT_PLAN.test(l.msg));
+  if (actions.length > 8) rows.push(`<div class="step todo">+ ${actions.length - 8} earlier, click the trunk to read them</div>`);
+  actions.slice(-8).forEach(l => {
+    const text = l.msg.replace(AGENT_LINE, '');
+    rows.push(`<div class="step" title="${escapeHtml(text)}"><small>${escapeHtml(l.ts)}</small> ${escapeHtml(text)}</div>`);
+  });
+  return rows.join('');
 }
 
 function getTaskLogs(taskId) {
@@ -4865,7 +4907,8 @@ function renderLiveTreeNode(task, byParent) {
       const w = stCls.includes('done') ? '100%' : stCls.includes('active') ? '55%' : '0%';
       return `<div class="stage ${stCls}" data-i="${i}"><div class="bar"><i style="width:${w}"></i><span><em>${s}</em><em class="at"></em><em class="sync">${label}</em></span></div></div>`;
     }).join('')}</div>` +
-    `<div class="tree-activity${actCls}"><div class="tree-activity-top"><span class="tree-activity-dot"></span><span class="tree-act-state">${actLabel}</span><span class="tree-elapsed">${actElapsed}</span></div><div class="tree-activity-text" title="${escapeHtml(actText)}">${escapeHtml(actText)}</div></div>`;
+    `<div class="tree-activity${actCls}"><div class="tree-activity-top"><span class="tree-activity-dot"></span><span class="tree-act-state">${actLabel}</span><span class="tree-elapsed">${actElapsed}</span></div><div class="tree-activity-text" title="${escapeHtml(actText)}">${escapeHtml(actText)}</div></div>` +
+    `<div class="tree-steps">${stepsHtml(task.id)}</div>`;
   attachKillSwitch(el, async () => {
     try {
       await window.MAGI_BRIDGE.invoke('kill_task_tree', { taskId: task.id });

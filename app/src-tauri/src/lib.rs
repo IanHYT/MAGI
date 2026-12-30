@@ -925,6 +925,16 @@ fn spawn_agent_task(
                             goal_id,
                         ));
                     }
+                    // The last scout is back: start the builders that were waiting on it.
+                    if let Some(pid) = task.parent_id.filter(|_| magi_runners::is_scout(&task.title)) {
+                        let waiting = store.list_tasks(None, Some(pid)).unwrap_or_default();
+                        let scouting = waiting.iter().any(|t| magi_runners::is_scout(&t.title) && !matches!(t.status.as_str(), "done" | "cancelled"));
+                        if !scouting && waiting.iter().any(|t| t.status == "open" && !t.description.contains("[agent: antigravity")) {
+                            if let Err(e) = launch_children(&app_bg, &repo, &db_path_bg, &store, pid, None) {
+                                let _ = app_bg.emit("magi://log", json!({ "level": "error", "lvl": "err", "agent": "MAGI", "task_id": pid, "title": "PLAN", "msg": e }));
+                            }
+                        }
+                    }
                     // Auto-chain Antigravity test-suite siblings once all non-AGY siblings finish done.
                     if agent_bg != "antigravity" {
                         if let Some(pid) = task.parent_id {
@@ -2749,6 +2759,19 @@ fn launch_children(
         } else if agent == "antigravity" {
             agy_children.push((ch.id, agent, strength));
         }
+    }
+
+    // Builders wait for the scouts, or they decide before anyone has looked.
+    let scouts: Vec<i64> = store
+        .list_tasks(None, Some(parent_id))
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .filter(|t| magi_runners::is_scout(&t.title) && !matches!(t.status.as_str(), "done" | "cancelled"))
+        .map(|t| t.id)
+        .collect();
+    if claude_children.iter().any(|(id, ..)| scouts.contains(id)) {
+        claude_children.retain(|(id, ..)| scouts.contains(id));
+        agy_children.clear();
     }
 
     let to_spawn = if !claude_children.is_empty() {

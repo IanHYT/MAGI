@@ -2,6 +2,7 @@ pub mod antigravity;
 pub mod backup_power;
 pub mod base;
 pub mod claude;
+mod journal;
 pub mod trace;
 
 pub use antigravity::{gemini_model_for_strength, AntigravityRunner};
