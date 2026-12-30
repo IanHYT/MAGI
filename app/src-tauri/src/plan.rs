@@ -1,6 +1,7 @@
 //! Run mode, and editing a plan before it starts.
 
 use super::*;
+use magi_runners::ChatMessage;
 
 /// "ask" (default): approve the plan, then each agent start and each merge.
 /// "review": approve the plan and each merge. "auto": neither plan nor start nor clean merge.
@@ -65,7 +66,7 @@ impl PlanStep {
 }
 
 /// Subtasks of a goal that nothing has started: the only ones a plan edit may replace.
-fn pending_steps(state: &AppState, store: &Store, parent_id: i64) -> Result<Vec<magi_core::Task>, String> {
+fn pending_steps(state: &AppState, store: &Store, parent_id: i64) -> Result<Vec<magi_core::db::Task>, String> {
     let running = state
         .running_tasks
         .lock()

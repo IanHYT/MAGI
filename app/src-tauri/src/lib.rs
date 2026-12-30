@@ -2705,13 +2705,17 @@ async fn plan_after_scouts(app: AppHandle, repo: PathBuf, db_path: PathBuf, stor
                 emit_state(&app, &repo, &store, &state.usage);
             } else {
                 emit_state(&app, &repo, &store, &state.usage);
-                let question = format!("Scouting done. Start the build? {}", added.join("; "));
-                let (tx, rx) = oneshot::channel::<String>();
-                state.pending_ask.lock().await.insert(goal_id, tx);
-                let _ = app.emit("magi://prompt", json!({ "task_id": goal_id, "prompt": question, "options": ["y", "n"] }));
-                log("warn", question);
-                let ans = rx.await.unwrap_or_else(|_| "n".to_string());
-                if matches!(ans.trim().to_lowercase().as_str(), "y" | "yes" | "approve") {
+                // Auto mode starts the build without asking.
+                let go = plan::run_mode(&store) == "auto" || {
+                    let question = format!("Scouting done. Start the build? {}", added.join("; "));
+                    let (tx, rx) = oneshot::channel::<String>();
+                    state.pending_ask.lock().await.insert(goal_id, tx);
+                    let _ = app.emit("magi://prompt", json!({ "task_id": goal_id, "prompt": question, "options": ["y", "n"] }));
+                    log("warn", question);
+                    let ans = rx.await.unwrap_or_else(|_| "n".to_string());
+                    matches!(ans.trim().to_lowercase().as_str(), "y" | "yes" | "approve")
+                };
+                if go {
                     if let Err(e) = launch_children(&app, &repo, &db_path, &store, goal_id, None) {
                         log("err", e);
                     }
