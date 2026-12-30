@@ -1,5 +1,6 @@
 pub mod db;
 pub mod mcp;
+pub mod skills;
 
 #[derive(Debug, thiserror::Error)]
 pub enum CoreError {

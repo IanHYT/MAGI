@@ -5,6 +5,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
+use magi_core::skills::{self, Turn};
 use magi_core::db::{Store, USER};
 use magi_git::WorktreeManager;
 use magi_orchestrator::{AskFn, Orchestrator, SayFn};
@@ -2114,8 +2115,57 @@ async fn run_claude_text_in(
     }
 }
 
+/// Expand a slash command in the newest user message before any model sees it.
+/// `Ok(Err(reply))` means code already answered; `Ok(Ok(Some(name)))` means the
+/// model's answer is a draft of the skill `name`.
+fn apply_skill(
+    messages: &mut [magi_runners::ChatMessage],
+) -> Result<Result<Option<String>, Value>, String> {
+    let Some(at) = messages.iter().rposition(|m| m.role == "user") else {
+        return Ok(Ok(None));
+    };
+    let replies: Vec<&str> = messages[..at]
+        .iter()
+        .filter(|m| m.role == "assistant")
+        .map(|m| m.content.as_str())
+        .collect();
+    let turn = skills::chat_turn(&skills::user_dir(), &messages[at].content, &replies)
+        .map_err(|e| e.to_string())?;
+    Ok(match turn {
+        Turn::Pass => Ok(None),
+        Turn::Expanded(text) => {
+            messages[at].content = text;
+            Ok(None)
+        }
+        Turn::Draft { name, prompt } => {
+            messages[at].content = prompt;
+            Ok(Some(name))
+        }
+        Turn::Reply(reply) => Err(json!({ "ok": true, "provider": "MAGI", "reply": reply })),
+    })
+}
+
+fn as_draft(mut res: Value, draft: Option<String>) -> Value {
+    if let Some(name) = draft {
+        let text = res["reply"].as_str().unwrap_or_default();
+        res["reply"] = json!(skills::draft_reply(&name, text));
+    }
+    res
+}
+
 #[tauri::command]
 async fn quick_chat(
+    state: State<'_, AppState>,
+    model_id: String,
+    mut messages: Vec<magi_runners::ChatMessage>,
+) -> Result<Value, String> {
+    match apply_skill(&mut messages)? {
+        Ok(draft) => Ok(as_draft(quick_chat_model(state, model_id, messages).await?, draft)),
+        Err(reply) => Ok(reply),
+    }
+}
+
+async fn quick_chat_model(
     state: State<'_, AppState>,
     model_id: String,
     messages: Vec<magi_runners::ChatMessage>,
@@ -2285,6 +2335,16 @@ async fn open_popout_window(app: AppHandle, view: String) -> Result<Value, Strin
 #[tauri::command]
 async fn local_chat(
     state: State<'_, AppState>,
+    mut messages: Vec<magi_runners::ChatMessage>,
+) -> Result<Value, String> {
+    match apply_skill(&mut messages)? {
+        Ok(draft) => Ok(as_draft(local_chat_model(state, messages).await?, draft)),
+        Err(reply) => Ok(reply),
+    }
+}
+
+async fn local_chat_model(
+    state: State<'_, AppState>,
     messages: Vec<magi_runners::ChatMessage>,
 ) -> Result<Value, String> {
     let (repo, _db, store) = state.ctx_clone()?;
@@ -2332,6 +2392,16 @@ async fn local_chat(
 
 #[tauri::command]
 async fn escalate_haiku(
+    state: State<'_, AppState>,
+    mut messages: Vec<magi_runners::ChatMessage>,
+) -> Result<Value, String> {
+    match apply_skill(&mut messages)? {
+        Ok(draft) => Ok(as_draft(escalate_haiku_model(state, messages).await?, draft)),
+        Err(reply) => Ok(reply),
+    }
+}
+
+async fn escalate_haiku_model(
     state: State<'_, AppState>,
     messages: Vec<magi_runners::ChatMessage>,
 ) -> Result<Value, String> {
@@ -2477,8 +2547,25 @@ async fn plan_goal(
     goal: String,
 ) -> Result<Value, String> {
     let (repo, _db_path, store) = state.ctx_clone()?;
-    let context = planner_context(&repo, &store);
-    let (provider, reasoning, specs) = route(&repo, &store, &state.usage, &goal, &context).await?;
+    let skill = skills::expand_goal(&skills::user_dir(), &goal).map_err(|e| e.to_string())?;
+    let scout = skill.as_ref().is_some_and(|(name, _)| name == "scout");
+    // The task keeps what was typed; the planner reads the expanded wording.
+    let asked = skill.map_or_else(|| goal.clone(), |(_, text)| text);
+    let (provider, reasoning, specs) = if scout {
+        // One read-only agent. Nothing to split, so no planner model is asked.
+        let spec = magi_runners::Subtask {
+            title: format!("Scout: {}", goal.trim()["/scout".len()..].trim()),
+            description: asked,
+            agent: "claude".to_string(),
+            strength: "light".to_string(),
+            why: String::new(),
+            kind: "scout".to_string(),
+        };
+        ("MAGI".to_string(), String::new(), vec![spec])
+    } else {
+        let context = planner_context(&repo, &store);
+        route(&repo, &store, &state.usage, &asked, &context).await?
+    };
 
     if specs.is_empty() {
         let _ = app.emit(
