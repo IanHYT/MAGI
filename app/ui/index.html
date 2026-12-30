@@ -4976,6 +4976,7 @@ let cgSeq = 0;
 let cgKnown = null;
 let cgRepo = '';
 let cgCurrent = null;
+let cgNodes = [];
 
 function cgResult(n, isNew) {
   const b = document.createElement('button');
@@ -5004,6 +5005,7 @@ async function cgRefresh() {
   const added = cgKnown ? nodes.filter(n => !cgKnown.has(key(n))) : [];
   const first = !cgKnown;
   cgKnown = new Set(nodes.map(key));
+  cgNodes = nodes;
   if (!first && !added.length) return;
   if (!$('cg-in').value.trim()) {
     const fresh = new Set(added.map(key));
@@ -5070,7 +5072,19 @@ async function cgSearch() {
   }
 }
 
-$('tab-graph').addEventListener('click', () => { setActiveView('graph'); cgRefresh(); });
+// An empty canvas reads as broken, so open on the first function that has something to connect to.
+async function cgAuto() {
+  if (cgCurrent || !window.MAGI_BRIDGE.isTauri) return;
+  const seq = cgSeq;
+  for (const n of cgNodes.filter(n => n.kind === 'function' || n.kind === 'method').slice(0, 12)) {
+    const lookup = mode => window.MAGI_BRIDGE.invoke('graph_lookup', { mode, symbol: n.name, file: n.filePath }).catch(() => null);
+    const [up, down] = await Promise.all([lookup('callers'), lookup('callees')]);
+    if (seq !== cgSeq) return;
+    if ((up?.callers?.length || 0) + (down?.callees?.length || 0) >= 2) return cgFocus(n);
+  }
+}
+
+$('tab-graph').addEventListener('click', () => { setActiveView('graph'); cgRefresh().then(cgAuto); });
 $('cg-in').addEventListener('keydown', e => { if (e.key === 'Enter') cgSearch(); });
 
 setTheme(currentTheme);
