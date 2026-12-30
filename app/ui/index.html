@@ -945,6 +945,9 @@
   }
   #canvas > * { zoom: var(--tree-zoom, 1); }
   .rerouted { color: var(--amber); font-weight: bold; }
+  #launch-offer { position: fixed; z-index: 50; left: 50%; bottom: 90px; transform: translateX(-50%); max-width: 520px; padding: 12px 16px; background: #000; border: 2px solid var(--mint); color: var(--mint); text-align: center; }
+  #launch-offer[hidden] { display: none; }
+  #launch-offer button { margin: 8px 6px 0; }
   .tree-steps { margin: 4px 0 0 10px; border-left: 2px solid currentColor; font-size: 10px; max-width: 240px; }
   .tree.collapsed .tree-steps, .tree-steps:empty { display: none; }
   .step { position: relative; padding: 2px 0 2px 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -2439,6 +2442,8 @@
   </footer>
 
   </div><!-- /#harness-view -->
+
+  <div id="launch-offer" hidden role="dialog"><div class="what"></div><button id="launch-yes">LAUNCH</button><button id="launch-no">NOT NOW</button></div>
 
   <section id="graph-view">
     <div id="cg-side">
@@ -4197,6 +4202,15 @@ $('btn-coord-mode').addEventListener('click', () => {
   applyCoordinatorMode(coordinatorMode === 'claude' ? 'local' : 'claude');
 });
 
+// Nothing runs without a yes, and the box says exactly what that yes will run.
+function offerLaunch(offer) {
+  const box = $('launch-offer');
+  box.querySelector('.what').textContent = `"${offer.title}" is built. Launch now? This will ${offer.what}.`;
+  box.hidden = false;
+}
+$('launch-yes').addEventListener('click', () => { $('launch-offer').hidden = true; $('btn-run-preview').click(); });
+$('launch-no').addEventListener('click', () => { $('launch-offer').hidden = true; });
+
 $('btn-run-preview').addEventListener('click', async () => {
   if (!window.MAGI_BRIDGE.isTauri) {
     termLog('PREVIEW', 'DEMO', 'Run / Preview requires the desktop app', 'warn');
@@ -5854,6 +5868,7 @@ function runBootSequence(tasks) {
 
 if (window.MAGI_BRIDGE.isTauri) {
   window.MAGI_BRIDGE.onEvent('magi://state', (payload) => applyLiveState(payload));
+  window.MAGI_BRIDGE.onEvent('magi://launch_offer', offerLaunch);
   renderMagi();
   const p1 = Promise.resolve(syncLiveState()).then(cgRefresh).finally(() => markBootCore('bc-balthasar', 'LIVE STATE & REPO SYNCED', 34));
   const p2 = Promise.resolve(loadModelSelector()).finally(() => markBootCore('bc-melchior', 'MODEL REGISTRY READY', 67));
