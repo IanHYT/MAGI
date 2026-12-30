@@ -1585,6 +1585,15 @@ fn set_token_savers(app: AppHandle, state: State<'_, AppState>, enabled: bool) -
     Ok(json!({ "ok": true, "token_savers": enabled }))
 }
 
+#[tauri::command]
+fn graph_map(state: State<'_, AppState>) -> Result<Value, String> {
+    let (repo, _db, _store) = state.ctx_clone()?;
+    if !repo.join(".codegraph").exists() {
+        return Err("This repo has no CodeGraph index yet. Press Index Graph on the Harness tab.".into());
+    }
+    magi_core::graph::map(&repo).map_err(|e| e.to_string())
+}
+
 /// Read-only CodeGraph lookups for the Graph tab: `search`, `callers` or `callees` of a symbol.
 #[tauri::command]
 async fn graph_lookup(
@@ -3052,6 +3061,7 @@ pub fn run() {
             set_auto_codegraph,
             set_token_savers,
             graph_lookup,
+            graph_map,
             set_coordinator_mode,
             plan::set_run_mode,
             plan::save_plan,

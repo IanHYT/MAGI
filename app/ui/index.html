@@ -1882,6 +1882,16 @@
   #cg-status { font-size: 11px; margin-bottom: 6px; }
   #cg-main { overflow: auto; }
   #cg-svg { width: 100%; flex: none; }
+  #cg-map-btn { width: 100%; margin-bottom: 6px; }
+  #cg-svg rect { fill: #000; stroke: var(--amber); stroke-width: 1; }
+  #cg-svg g.cg-file-box { cursor: pointer; }
+  #cg-svg g.cg-file-box:hover rect { fill: var(--amber-panel); }
+  #cg-svg g.cg-picked rect { fill: var(--amber); }
+  #cg-svg g.cg-picked text { fill: #000; font-weight: bold; }
+  #cg-svg path.cg-link { fill: none; stroke: var(--amber); opacity: .3; }
+  #cg-svg path.cg-link.out { opacity: 1; }
+  #cg-svg path.cg-link.in { stroke: var(--mint); opacity: 1; }
+  #cg-svg path.cg-link.off { opacity: .06; }
   #cg-svg polygon { fill: #000; stroke: var(--amber); stroke-width: 2; }
   #cg-svg line { stroke: var(--amber); stroke-width: 1; opacity: .45; }
   #cg-svg g.cg-node { cursor: pointer; }
@@ -2431,6 +2441,7 @@
   <section id="graph-view">
     <div id="cg-side">
       <div class="cg-title">CODE GRAPH // SEARCH</div>
+      <button id="cg-map-btn">WHOLE ARCHITECTURE</button>
       <input id="cg-in" type="text" placeholder="symbol name, then Enter" spellcheck="false" autocomplete="off">
       <div id="cg-results"></div>
     </div>
@@ -5578,6 +5589,7 @@ async function cgFocus(node) {
     const callees = (down && down.callees) || [];
     const svg = $('cg-svg');
     svg.replaceChildren();
+    svg.style.minWidth = '';
     const width = Math.max(svg.clientWidth, 640);
     const rows = Math.max(callers.length, callees.length, 1);
     const height = rows * 62 + 20;
@@ -5598,6 +5610,88 @@ async function cgFocus(node) {
     if (seq === cgSeq) status.textContent = String(err);
   }
 }
+
+// Every file and how they connect. Columns are folders; large repos collapse to one box per folder.
+async function cgMap() {
+  cgCurrent = null;
+  const seq = ++cgSeq;
+  const status = $('cg-status');
+  let map;
+  try {
+    map = await window.MAGI_BRIDGE.invoke('graph_map', {});
+  } catch (err) {
+    status.textContent = String(err);
+    return;
+  }
+  if (seq !== cgSeq) return;
+  const folder = p => p.includes('/') ? p.slice(0, p.lastIndexOf('/')) : '.';
+  const byFolder = map.files.length > 150;
+  const id = p => byFolder ? folder(p) : p;
+  const boxes = new Map();
+  map.files.forEach(f => {
+    const box = boxes.get(id(f.path)) || { id: id(f.path), symbols: 0, files: [], column: folder(f.path) };
+    box.symbols += f.symbols;
+    box.files.push(f.path);
+    boxes.set(box.id, box);
+  });
+  const links = new Map();
+  map.edges.forEach(e => {
+    const from = id(e.from), to = id(e.to), key = from + '>' + to;
+    if (from === to || !boxes.has(from) || !boxes.has(to)) return;
+    links.set(key, { from, to, count: (links.get(key)?.count || 0) + e.count });
+  });
+  const columns = new Map();
+  [...boxes.values()].forEach(box => {
+    const name = byFolder ? box.column.split('/')[0] : box.column;
+    columns.set(name, [...(columns.get(name) || []), box]);
+  });
+  const svg = $('cg-svg');
+  svg.replaceChildren();
+  const step = 190, boxW = 168, rowH = 34;
+  [...columns.entries()].forEach(([name, list], c) => {
+    cgSvg('text', { x: c * step + boxW / 2 + 40, y: 14, class: 'cg-folder' }, svg).textContent = cgClip(name === '.' ? '(root)' : name.replace(/^crates\/|\/src$/g, ''), 26);
+    list.sort((a, b) => b.symbols - a.symbols).forEach((box, r) => {
+      box.x = c * step + 40;
+      box.y = 26 + r * rowH;
+    });
+  });
+  const width = columns.size * step + 40;
+  const height = Math.max(...[...columns.values()].map(l => l.length), 1) * rowH + 40;
+  const paths = [...links.values()].map(l => {
+    const a = boxes.get(l.from), b = boxes.get(l.to);
+    const right = b.x > a.x, same = a.x === b.x;
+    const x1 = a.x + (right || same ? boxW : 0), x2 = b.x + (right ? 0 : boxW);
+    const bend = same ? 40 : (x2 - x1) / 2;
+    const d = `M ${x1} ${a.y + 11} C ${x1 + bend} ${a.y + 11}, ${same ? x2 + bend : x2 - bend} ${b.y + 11}, ${x2} ${b.y + 11}`;
+    const path = cgSvg('path', { d, class: 'cg-link', 'stroke-width': Math.min(1 + Math.log2(l.count), 5) }, svg);
+    cgSvg('title', {}, path).textContent = `${l.from} uses ${l.to} (${l.count})`;
+    return { ...l, path };
+  });
+  const groups = new Map();
+  const pick = box => {
+    paths.forEach(p => p.path.setAttribute('class', 'cg-link ' + (p.from === box.id ? 'out' : p.to === box.id ? 'in' : 'off')));
+    groups.forEach(g => g.classList.remove('cg-picked'));
+    groups.get(box.id).classList.add('cg-picked');
+    const uses = paths.filter(p => p.from === box.id).length;
+    const usedBy = paths.filter(p => p.to === box.id).length;
+    status.textContent = `${box.id}: uses ${uses} (bright), used by ${usedBy} (green). Its symbols are listed on the left.`;
+    $('cg-results').replaceChildren(...cgNodes.filter(n => box.files.includes(n.filePath)).slice(0, 80).map(n => cgResult(n)));
+  };
+  boxes.forEach(box => {
+    const g = cgSvg('g', { class: 'cg-file-box' }, svg);
+    groups.set(box.id, g);
+    cgSvg('rect', { x: box.x, y: box.y, width: boxW, height: 22 }, g);
+    const name = byFolder ? box.id : box.id.slice(box.id.lastIndexOf('/') + 1);
+    cgSvg('text', { x: box.x + boxW / 2, y: box.y + 15 }, g).textContent = `${name.length > 22 ? name.slice(0, 21) + '…' : name} · ${box.symbols}`;
+    cgSvg('title', {}, g).textContent = box.id;
+    g.addEventListener('click', () => pick(box));
+  });
+  svg.setAttribute('viewBox', `0 0 ${width} ${height}`);
+  svg.style.height = height + 'px';
+  svg.style.minWidth = width * 0.7 + 'px';
+  status.textContent = `${map.files.length} file(s), ${links.size} connection(s)${byFolder ? ', grouped by folder' : ''}. Click a box to trace it.`;
+}
+$('cg-map-btn').onclick = cgMap;
 
 async function cgSearch() {
   const q = $('cg-in').value.trim();
