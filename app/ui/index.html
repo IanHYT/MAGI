@@ -4182,6 +4182,8 @@ window.MAGI_BRIDGE.onEvent('magi://log', (payload) => {
       stuck: false,
     });
     updateTreeActivityDom(id);
+    // Redraw as soon as a line that moves a stage arrives, not at the next snapshot.
+    if (STAGE_LINE.test(msg)) applyLiveState({ tasks: LIVE_TASKS });
   }
 });
 
@@ -4211,6 +4213,7 @@ window.MAGI_BRIDGE.onEvent('magi://verdict', (payload) => {
 });
 
 const LIVE_STAGES = ['OPEN', 'RUNNING', 'REVIEW / GATE', 'DONE'];
+const STAGE_LINE = /^(auto-dispatched|Denied by user|review: |tests \(|merged and cleaned up|merge conflict|not merged)|nothing to merge|claimed by .*worktree|reusing existing worktree/;
 const LIVE_LOGS = new Map();       // taskId -> [{ts, msg, lvl}]
 const LIVE_PROMPTS = new Map();    // taskId -> { prompt, options }
 const LIVE_ACTIVITY = new Map();   // taskId -> { text, startedAt, lvl, running }
@@ -4316,6 +4319,61 @@ function numberTasks(list, byParent, prefix) {
 }
 const taskNumber = task => '#' + (TASK_NUMBERS.get(task.id) || task.id);
 
+// Per-subtask pipeline. Every step is driven by a status, prompt or log line the app already receives.
+const SUB_STAGES = ['GATE', 'WORKTREE', 'AGENT RUN', 'REVIEW', 'TESTS', 'MERGE'];
+function subStages(task) {
+  const all = getTaskLogs(task.id).map(l => l.msg);
+  const run = all.map(m => /^auto-dispatched/.test(m)).lastIndexOf(true);
+  const logs = run < 0 ? all : all.slice(run); // a re-run must not inherit the last run's lines
+  const last = re => [...logs].reverse().find(m => re.test(m));
+  const prompt = (LIVE_PROMPTS.get(task.id) || {}).prompt || '';
+  const out = SUB_STAGES.map(() => ['wait', '']);
+  const set = (i, cls, label) => { out[i] = [cls, label]; };
+
+  if (/^Permission:/.test(prompt)) { set(0, 'input', 'INPUT?'); return out; }
+  if (last(/^Denied by user/)) { set(0, 'fail dead', 'DENIED'); return out; }
+  const claimed = last(/claimed by .*worktree|reusing existing worktree/);
+  if (task.status === 'open' && !last(/^auto-dispatched/) && !claimed) return out;
+  set(0, 'done', 'SYNC');
+
+  if (!claimed && task.status === 'open') { set(1, 'active', 'RUN'); return out; }
+  if (!claimed && task.status === 'blocked' && last(/^Task failed/)) { set(1, 'fail', 'FAIL'); return out; }
+  set(1, 'done', 'SYNC');
+
+  if (task.status === 'in_progress') { set(2, 'active', 'RUN'); return out; }
+  if (task.status === 'needs_input') { set(2, 'input', 'INPUT?'); return out; }
+  if (task.status === 'blocked') { set(2, 'fail', 'FAIL'); return out; }
+  if (task.status === 'cancelled') { set(2, 'fail dead', 'ABORT'); return out; }
+  set(2, 'done', 'SYNC');
+  if (!claimed) return out; // no history (app restarted): don't guess what happened after the run
+
+  if (!last(/^review: /)) { set(3, 'active', 'RUN'); return out; }
+  set(3, 'done', 'SYNC');
+
+  const tests = last(/^tests \(.*\) exit -?\d+/);
+  const merging = /merge .* into the current branch/.test(prompt);
+  const merged = last(/^merged and cleaned up/);
+  const conflict = last(/^merge conflict/);
+  const kept = last(/^not merged/);
+  const empty = last(/nothing to merge/);
+  const reachedMerge = merging || merged || conflict || kept;
+  if (tests) {
+    const code = Number(tests.match(/exit (-?\d+)/)[1]);
+    set(4, code === 0 ? 'done' : 'fail', code === 0 ? 'SYNC' : 'EXIT ' + code);
+  } else if (reachedMerge) {
+    set(4, 'wait', 'SKIP');
+  } else if (!empty) {
+    set(4, 'active', 'RUN');
+  }
+
+  if (merged) set(5, 'done', 'MERGED');
+  else if (conflict) set(5, 'fail', 'CONFLICT');
+  else if (merging) set(5, 'input', 'INPUT?');
+  else if (kept) set(5, 'wait', 'KEPT');
+  else if (empty) set(5, 'wait', 'NO DIFF');
+  return out;
+}
+
 function renderLiveTreeNode(task, byParent) {
   const children = byParent.get(task.id) || [];
   const el = document.createElement('div');
@@ -4353,15 +4411,18 @@ function renderLiveTreeNode(task, byParent) {
   const actLabel = act ? (act.lvl === 'err' ? 'ERROR' : act.lvl === 'warn' ? 'WAITING' : act.running ? 'ACTIVE' : 'IDLE') : (task.status === 'in_progress' ? 'ACTIVE' : task.status === 'needs_input' ? 'WAITING' : task.status === 'blocked' ? 'BLOCKED' : task.status === 'done' ? 'DONE' : 'IDLE');
   const actText = act ? act.text : (task.summary || (task.status === 'open' ? 'waiting to start…' : ''));
   const actElapsed = act ? fmtElapsed(Date.now() - act.startedAt) : (actRunning ? '00:00' : '');
+  // Goals that were split keep their four stages; anything an agent runs gets the full pipeline.
+  const steps = isRoot && children.length > 0
+    ? LIVE_STAGES.map((s, i) => [s, stageStates[i], labels[i]])
+    : subStages(task).map(([stCls, label], i) => [SUB_STAGES[i], stCls, label]);
   el.dataset.taskId = String(task.id);
   el.dataset.taskStatus = task.status;
   el.innerHTML =
     `<div class="tree-head"><b>${escapeHtml(owner)}</b><span>${taskNumber(task)} ${escapeHtml(task.title)}<em class="fold-badge"></em><br><small>${escapeHtml(task.status)} • ${escapeHtml(created)}</small></span><button type="button" class="tree-kill-btn" title="Kill task tree">✕</button></div>` +
     `<div class="kill-confirm-bar"><button type="button" class="btn-confirm-kill">[ CONFIRM KILL ]</button><button type="button" class="btn-cancel-kill">[ cancel ]</button></div>` +
-    `<div class="trunk">${LIVE_STAGES.map((s, i) => {
-      const stCls = stageStates[i];
-      const w = stCls.includes('done') || stCls.includes('fail') ? '100%' : stCls.includes('active') ? '55%' : '0%';
-      return `<div class="stage ${stCls}" data-i="${i}"><div class="bar"><i style="width:${w}"></i><span><em>${s}</em><em class="at"></em><em class="sync">${labels[i]}</em></span></div></div>`;
+    `<div class="trunk">${steps.map(([s, stCls, label], i) => {
+      const w = stCls.includes('done') ? '100%' : stCls.includes('active') ? '55%' : '0%';
+      return `<div class="stage ${stCls}" data-i="${i}"><div class="bar"><i style="width:${w}"></i><span><em>${s}</em><em class="at"></em><em class="sync">${label}</em></span></div></div>`;
     }).join('')}</div>` +
     `<div class="tree-activity${actCls}"><div class="tree-activity-top"><span class="tree-activity-dot"></span><span class="tree-act-state">${actLabel}</span><span class="tree-elapsed">${actElapsed}</span></div><div class="tree-activity-text" title="${escapeHtml(actText)}">${escapeHtml(actText)}</div></div>`;
   attachKillSwitch(el, async () => {
