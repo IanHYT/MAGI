@@ -55,7 +55,9 @@ CREATE TABLE IF NOT EXISTS messages (
   created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
 );
 -- A goal nobody owns finishes when its last subtask does. It stays claimable until then.
-CREATE TRIGGER IF NOT EXISTS roll_up_parent AFTER UPDATE OF status ON tasks
+-- Scouting alone never finishes it: the planner still has to plan the build.
+DROP TRIGGER IF EXISTS roll_up_parent;
+CREATE TRIGGER roll_up_parent AFTER UPDATE OF status ON tasks
 WHEN NEW.status IN ('done','cancelled') AND NEW.parent_id IS NOT NULL
 BEGIN
   UPDATE tasks SET
@@ -63,7 +65,9 @@ BEGIN
              THEN 'done' ELSE 'cancelled' END,
     updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
   WHERE id = NEW.parent_id AND owner_agent IS NULL AND status = 'open'
-    AND NOT EXISTS (SELECT 1 FROM tasks WHERE parent_id = NEW.parent_id AND status NOT IN ('done','cancelled'));
+    AND NOT EXISTS (SELECT 1 FROM tasks WHERE parent_id = NEW.parent_id AND status NOT IN ('done','cancelled'))
+    AND (EXISTS (SELECT 1 FROM tasks WHERE parent_id = NEW.parent_id AND title NOT LIKE 'scout%' AND title NOT LIKE 'recon%')
+         OR NOT EXISTS (SELECT 1 FROM tasks WHERE parent_id = NEW.parent_id AND status = 'done'));
 END;
 -- Settle goals saved before the trigger existed.
 UPDATE tasks SET status = status WHERE parent_id IS NOT NULL;
@@ -708,6 +712,17 @@ impl Store {
         })
     }
 
+    /// Close a goal nobody owns, for when scouting showed there is nothing to build.
+    pub fn close_goal(&self, task_id: i64) -> Result<(), CoreError> {
+        self.tx(|conn| {
+            conn.execute(
+                &format!("UPDATE tasks SET status='done', updated_at={NOW_SQL} WHERE id=?1 AND owner_agent IS NULL"),
+                params![task_id],
+            )?;
+            Ok(())
+        })
+    }
+
     /// Returns unread messages and marks them read, atomically.
     pub fn read_messages(&self, agent_id: &str) -> Result<Vec<Message>, CoreError> {
         self.tx(|conn| {
@@ -1241,6 +1256,19 @@ mod tests {
         assert_eq!(status(), "open", "one subtask still unfinished");
         store.claim_task(b, "antigravity").unwrap();
         store.mark_done(b, "antigravity", "b", "x").unwrap();
+        assert_eq!(status(), "done");
+    }
+
+    #[test]
+    fn scouting_alone_leaves_the_goal_open() {
+        let (_dir, store) = test_store(Limits::default());
+        let goal = store.create_task("goal", "", None).unwrap()["task"]["id"].as_i64().unwrap();
+        let scout = store.create_task("Scout: look", "", Some(goal)).unwrap()["task"]["id"].as_i64().unwrap();
+        let status = || store.list_tasks(None, None).unwrap().into_iter().find(|t| t.id == goal).unwrap().status;
+        store.claim_task(scout, "claude").unwrap();
+        store.mark_done(scout, "claude", "b", "found it").unwrap();
+        assert_eq!(status(), "open");
+        store.close_goal(goal).unwrap();
         assert_eq!(status(), "done");
     }
 
