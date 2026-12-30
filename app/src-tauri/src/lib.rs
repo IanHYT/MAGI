@@ -754,6 +754,16 @@ impl Drop for AbortOnDrop {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Says on the task, and in the terminal, that Claude took over Antigravity's work.
+fn note_reroute(app: &AppHandle, store: &Store, task_id: i64, strength: &str) {
+    let msg = format!("Antigravity is out of quota, running on Claude {} instead", claude_model_for_strength(strength));
+    let _ = store.log_event(task_id, "warn", &msg);
+    let _ = app.emit(
+        "magi://log",
+        json!({ "level": "warn", "lvl": "warn", "agent": "CASPER • 3", "task_id": task_id, "title": format!("#{task_id}"), "msg": msg }),
+    );
+}
+
 fn spawn_agent_task(
     app: AppHandle,
     repo: PathBuf,
@@ -781,6 +791,16 @@ fn spawn_agent_task(
             }),
         );
         agent = "claude".to_string();
+    }
+
+    let spent = usage
+        .lock()
+        .ok()
+        .and_then(|g| g.agy_limits.clone())
+        .is_some_and(|l| l.session_pct == Some(100) || l.week_pct == Some(100));
+    if agent == "antigravity" && spent {
+        agent = "claude".to_string();
+        note_reroute(&app, &store, task_id, strength);
     }
 
     let claude_model = Some(claude_model_for_strength(strength).to_string());
@@ -898,6 +918,7 @@ fn spawn_agent_task(
             }
         }));
 
+        let mut reroute = false;
         let result = orch.run_task(task_id, &agent_bg).await;
         drop(poll_task);
 
@@ -978,6 +999,7 @@ fn spawn_agent_task(
                     }
                 }
             }
+            Err(magi_orchestrator::OrchestratorError::AntigravityOut) => reroute = true,
             Err(err) => {
                 let reason = format!("Task failed: {err} — choose Retry to re-run, Skip, or Abort.");
                 let _ = store.block_task(task_id, &agent_bg, &reason);
@@ -1004,6 +1026,13 @@ fn spawn_agent_task(
             g.remove(&task_id);
         }
         emit_state(&app_bg, &repo, &store, &usage);
+        // After the cleanup above, or it would forget the new run's handle.
+        if reroute {
+            note_reroute(&app_bg, &store, task_id, &strength_bg);
+            if let Err(e) = spawn_agent_task(app_bg.clone(), repo.clone(), db_path_bg.clone(), store.clone(), pending_ask_bg, running_cleanup, graph_busy, usage, task_id, "claude", &strength_bg) {
+                let _ = store.log_event(task_id, "err", &e);
+            }
+        }
     });
     if let Ok(mut g) = running_tasks.lock() {
         g.insert(task_id, handle);

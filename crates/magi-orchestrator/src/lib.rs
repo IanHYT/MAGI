@@ -42,6 +42,8 @@ pub enum OrchestratorError {
     Json(#[from] serde_json::Error),
     #[error("{0}")]
     Locked(String),
+    #[error("antigravity is out of quota")]
+    AntigravityOut,
     #[error("{0}")]
     Message(String),
 }
@@ -362,6 +364,12 @@ impl Orchestrator {
                 .store
                 .get_task(task_id)?
                 .ok_or_else(|| OrchestratorError::Message(format!("task #{task_id} not found")))?;
+
+            // Running out of Gemini says nothing about Claude, so hand the task over instead of locking both.
+            if !res.ok && agent == "antigravity" && task.status == "in_progress" && hit_limit(&res) && self.runners.contains_key("claude") {
+                self.store.release_task(task_id)?;
+                return Err(OrchestratorError::AntigravityOut);
+            }
 
             if !res.ok && hit_limit(&res) {
                 self.store.set_power_mode("low_power")?;

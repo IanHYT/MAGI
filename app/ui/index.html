@@ -944,6 +944,7 @@
     min-width: 0;
   }
   #canvas > * { zoom: var(--tree-zoom, 1); }
+  .rerouted { color: var(--amber); font-weight: bold; }
   .tree-steps { margin: 4px 0 0 10px; border-left: 2px solid currentColor; font-size: 10px; max-width: 240px; }
   .tree.collapsed .tree-steps, .tree-steps:empty { display: none; }
   .step { position: relative; padding: 2px 0 2px 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -4959,7 +4960,7 @@ function renderLiveTreeNode(task, byParent) {
   el.dataset.taskId = String(task.id);
   el.dataset.taskStatus = task.status;
   el.innerHTML =
-    `<div class="tree-head"><b>${escapeHtml(owner)}</b><span>${taskNumber(task)} ${escapeHtml(task.title)}<em class="fold-badge"></em><br><small>${escapeHtml(task.status)} • ${escapeHtml(created)}</small></span>${task.status === 'in_progress' && task.owner_agent ? '<button type="button" class="tree-prod-btn" title="Stop this agent and resume it with a correction">⟳</button>' : ''}<button type="button" class="tree-kill-btn" title="Kill task tree">✕</button></div>` +
+    `<div class="tree-head"><b>${escapeHtml(owner)}</b><span>${taskNumber(task)} ${escapeHtml(task.title)}<em class="fold-badge"></em><br><small>${escapeHtml(task.status)} • ${escapeHtml(created)}</small>${task.owner_agent === 'claude' && /\[agent: antigravity/i.test(task.description || '') ? '<br><small class="rerouted">ANTIGRAVITY → CLAUDE</small>' : ''}</span>${task.status === 'in_progress' && task.owner_agent ? '<button type="button" class="tree-prod-btn" title="Stop this agent and resume it with a correction">⟳</button>' : ''}<button type="button" class="tree-kill-btn" title="Kill task tree">✕</button></div>` +
     `<div class="kill-confirm-bar"><button type="button" class="btn-confirm-kill">[ CONFIRM KILL ]</button><button type="button" class="btn-cancel-kill">[ cancel ]</button></div>` +
     `<div class="trunk">${steps.map(([s, stCls, label], i) => {
       const w = stCls.includes('done') ? '100%' : stCls.includes('active') ? '55%' : '0%';

@@ -645,6 +645,14 @@ impl Store {
         })
     }
 
+    /// Hands a task back unowned, so a different agent can claim it.
+    pub fn release_task(&self, task_id: i64) -> Result<(), CoreError> {
+        self.tx(|conn| {
+            conn.execute("UPDATE tasks SET status='open', owner_agent=NULL WHERE id=?1 AND status='in_progress'", [task_id])?;
+            Ok(())
+        })
+    }
+
     pub fn block_task(
         &self,
         task_id: i64,
