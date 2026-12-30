@@ -939,6 +939,7 @@
     pointer-events: none;
   }
 
+  #btn-jump-failed { background: var(--red-dark); border: 1px solid var(--red); color: var(--red); font: inherit; cursor: pointer; padding: 2px 10px; margin: 0 10px; white-space: nowrap; }
   .trees-col {
     min-width: 0;
   }
@@ -2355,6 +2356,7 @@
     <div class="trees-col">
       <div class="canvas-header">
         <span>DELEGATION TREES // CLICK HEADER TO FOLD • CLICK TRUNK OR MAGI NODE TO INSPECT &amp; CHAT</span>
+        <button type="button" id="btn-jump-failed" hidden></button>
         <div class="canvas-legend">
           <span><i class="legend-dot" style="background:var(--mint)"></i>DONE/SYNC</span>
           <span><i class="legend-dot" style="background:var(--yellow)"></i>NEEDS INPUT</span>
@@ -4163,6 +4165,38 @@ function decide(el, ask, options, kind = 'warn') {
     }
   });
 }
+
+// Trees that stopped on an error. A killed one was stopped on purpose, so it doesn't count.
+function failedTrees() {
+  return Array.from(document.querySelectorAll('#canvas .tree'))
+    .filter(t => t.dataset.taskStatus === 'blocked' || t.querySelector('.stage.fail:not(.dead)'));
+}
+
+(() => {
+  const btn = $('btn-jump-failed');
+  let next = 0;
+  const count = () => {
+    const n = failedTrees().length;
+    btn.hidden = !n;
+    const label = `${n} FAILED ▸ JUMP`;
+    if (btn.textContent !== label) btn.textContent = label;
+  };
+  btn.onclick = () => {
+    const failed = failedTrees();
+    if (!failed.length) return;
+    const tree = failed[next++ % failed.length];
+    // Unfold it, and the goal above it, or there is nothing to scroll to.
+    for (const t of [tree.closest('.run-wrap')?.querySelector('.tree.root'), tree]) {
+      if (!t) continue;
+      t.classList.remove('collapsed');
+      if (t.taskId != null) COLLAPSED_TASKS.delete(t.taskId);
+    }
+    tree.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'center' });
+    tree.animate([{ outline: '4px solid var(--red)' }, { outline: '4px solid transparent' }], 1600);
+  };
+  new MutationObserver(count).observe($('canvas'), { childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'data-task-status'] });
+  count();
+})();
 
 function attachKillSwitch(el, onConfirm) {
   const killBtn = el.querySelector('.tree-kill-btn');
