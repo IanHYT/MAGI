@@ -95,6 +95,11 @@ impl ClaudeRunner {
             cmd.push("--resume".into());
             cmd.push(sid.to_string());
         }
+        // Thinking comes back empty by default; a traced run asks for the summaries.
+        if crate::trace::enabled() {
+            cmd.push("--thinking-display".into());
+            cmd.push("summarized".into());
+        }
         cmd
     }
 }
