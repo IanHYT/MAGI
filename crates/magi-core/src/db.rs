@@ -137,6 +137,16 @@ pub struct Task {
     pub decision_note: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+    /// The steps this task goes through, in order. The tree draws these and nothing else.
+    pub stages: Vec<String>,
+}
+
+/// Scouts only look, so there is nothing of theirs to review, test or merge.
+fn stages_for(title: &str) -> Vec<String> {
+    let title = title.trim_start().to_lowercase();
+    let looks_only = title.starts_with("scout") || title.starts_with("recon");
+    let all = ["GATE", "WORKTREE", "AGENT RUN", "REVIEW", "TESTS", "MERGE"];
+    all[..if looks_only { 3 } else { all.len() }].iter().map(|s| s.to_string()).collect()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -855,6 +865,7 @@ fn row_to_task(row: &Row<'_>) -> rusqlite::Result<Task> {
         decision_note: row.get("decision_note")?,
         created_at: row.get("created_at")?,
         updated_at: row.get("updated_at")?,
+        stages: stages_for(&row.get::<_, String>("title")?),
     })
 }
 
@@ -955,6 +966,12 @@ mod tests {
         let union: HashSet<i64> = a.union(&b).copied().collect();
         let expected: HashSet<i64> = [1, 2, 3].into_iter().collect();
         assert_eq!(union, expected, "unclaimed tasks: {:?}", union);
+    }
+
+    #[test]
+    fn only_tasks_that_change_code_get_a_merge_stage() {
+        assert_eq!(stages_for("Scout: read db.js"), ["GATE", "WORKTREE", "AGENT RUN"]);
+        assert_eq!(stages_for("Add history panel").last().unwrap(), "MERGE");
     }
 
     #[test]

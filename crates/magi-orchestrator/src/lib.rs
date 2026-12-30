@@ -381,6 +381,17 @@ impl Orchestrator {
             .store
             .get_task(task_id)?
             .ok_or_else(|| OrchestratorError::Message(format!("task #{task_id} not found")))?;
+        let merges = task.stages.iter().any(|s| s == "MERGE");
+        if !merges && task.status == "done" {
+            // A scout that edited anyway keeps its branch, unmerged, for a person to look at.
+            let _ = self.wt.commit_if_dirty(&wt, &format!("chore(magi): auto-commit task #{task_id} ({agent})")).await;
+            if let Some(branch) = task.branch_name.as_deref() {
+                if !self.wt.diff(branch, "HEAD").await?.1.trim().is_empty() {
+                    (self.say)("warn", &format!("scout changed code; not merged. Branch {branch} kept."));
+                }
+            }
+            return Ok(task);
+        }
         if task.status == "done" && task.branch_name.as_deref().is_some_and(|b| !b.is_empty()) && self.setting_on("strict_gate")? {
             for attempt in 0..=GATE_FIXES {
                 let branch = task.branch_name.as_deref().unwrap_or("");

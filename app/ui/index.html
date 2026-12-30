@@ -4908,9 +4908,7 @@ function renderLiveTreeNode(task, byParent) {
   // Goals that were split keep their four stages; anything an agent runs gets the full pipeline.
   const steps = isRoot && children.length > 0
     ? LIVE_STAGES.map((s, i) => [s, stageStates[i], labels[i]])
-    : subStages(task).map(([stCls, label], i) => [SUB_STAGES[i], stCls, label]);
-  // Scouts only look, so Review, Tests and Merge never apply, unless one changed code after all.
-  if (!children.length && /^\s*(scout|recon)/i.test(task.title) && !steps.slice(3).some(([, c, l]) => /input|fail/.test(c) || l === 'MERGED')) steps.splice(3);
+    : (states => (task.stages || SUB_STAGES).map(s => [s, ...states[SUB_STAGES.indexOf(s)]]))(subStages(task));
   el.dataset.taskId = String(task.id);
   el.dataset.taskStatus = task.status;
   el.innerHTML =
