@@ -896,6 +896,15 @@ fn spawn_agent_task(
                         Arc::clone(&usage),
                         Arc::clone(&graph_busy),
                     );
+                    if let Some(goal_id) = task.parent_id {
+                        tauri::async_runtime::spawn(plan_after_scouts(
+                            app_bg.clone(),
+                            repo.clone(),
+                            db_path_bg.clone(),
+                            store.clone(),
+                            goal_id,
+                        ));
+                    }
                     // Auto-chain Antigravity test-suite siblings once all non-AGY siblings finish done.
                     if agent_bg != "antigravity" {
                         if let Some(pid) = task.parent_id {
@@ -2364,15 +2373,54 @@ fn parse_strength_from_desc(desc: &str) -> String {
     }
 }
 
-#[tauri::command]
-async fn plan_goal(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    goal: String,
-) -> Result<Value, String> {
-    let (repo, _db_path, store) = state.ctx_clone()?;
-    let mut claude_plan: Option<(String, Vec<magi_runners::Subtask>)> = None;
-    if coordinator_mode(&store) == "claude" {
+/// The planner's reason for a subtask lives on the task, so a plan reviewed later still has it.
+fn with_why(desc: String, spec: &magi_runners::Subtask) -> String {
+    if spec.why.is_empty() {
+        desc
+    } else {
+        format!("{desc}\nWhy: {}", spec.why.replace('\n', " "))
+    }
+}
+
+/// What the planner gets to see besides the request: file names and earlier requests.
+fn planner_context(repo: &Path, store: &Store) -> String {
+    let mut cmd = std::process::Command::new("git");
+    cmd.args(["ls-files"]).current_dir(repo);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let listing = cmd.output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+    let mut files: Vec<&str> = listing.lines().take(150).collect();
+    if listing.lines().count() > files.len() {
+        files.push("(more files not listed)");
+    }
+    let goals: Vec<String> = store
+        .list_tasks(None, None)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|t| t.parent_id.is_none())
+        .map(|t| format!("- {}", t.title.chars().take(200).collect::<String>()))
+        .collect();
+    let recent = &goals[goals.len().saturating_sub(5)..];
+    format!(
+        "Project files:\n{}\n\nEarlier requests in this project, oldest first:\n{}",
+        files.join("\n"),
+        if recent.is_empty() { "(none)".to_string() } else { recent.join("\n") }
+    )
+}
+
+/// Asks the coordinator (Claude or the local model) to split `goal` into subtasks.
+async fn route(
+    repo: &Path,
+    store: &Store,
+    usage: &Arc<std::sync::Mutex<UsageStats>>,
+    goal: &str,
+    context: &str,
+) -> Result<(String, String, Vec<magi_runners::Subtask>), String> {
+    let mut claude_plan: Option<(String, String, Vec<magi_runners::Subtask>)> = None;
+    if coordinator_mode(store) == "claude" {
         let decomp_prompt = format!(
             "You are BALTHASAR-1, the router for a multi-agent coding harness. \
             If the user message is casual conversation, a greeting, or a simple question needing NO code changes or subagents, reply ONLY with []. \
@@ -2383,22 +2431,35 @@ async fn plan_goal(
             instructing them to inspect the relevant files/CodeGraph and post a concise architectural summary via post_update. \
             Otherwise, end with 1 concise test-suite & verification subtask assigned to 'antigravity' (strength 'light' or 'medium' for simple tests). \
             Reply ONLY with a JSON array of objects having keys: 'title' (string), 'description' (string), \
-            'agent' ('claude', 'antigravity', or 'local'), and 'strength' ('light', 'medium', or 'heavy').\n\nGoal: {goal}"
+            'agent' ('claude', 'antigravity', or 'local'), and 'strength' ('light', 'medium', or 'heavy').{rule}\n\n{context}\n\nGoal: {goal}",
+            rule = magi_runners::PLANNER_CONTEXT_RULE
         );
-        if let Some(raw) = run_claude_text(&decomp_prompt, "sonnet", 120, &state.usage).await {
-            if let Ok(mut parsed) = magi_runners::extract_json_array(&raw) {
-                magi_runners::ensure_test_suite_subtask(&goal, &mut parsed);
-                claude_plan = Some(("claude-sonnet".to_string(), parsed));
+        if let Some(raw) = run_claude_text(&decomp_prompt, "sonnet", 120, usage).await {
+            let (reasoning, reply) = magi_runners::split_reasoning(&raw);
+            if let Ok(mut parsed) = magi_runners::extract_json_array(&reply) {
+                magi_runners::ensure_test_suite_subtask(goal, &mut parsed);
+                claude_plan = Some(("claude-sonnet".to_string(), reasoning, parsed));
             }
         }
     }
-    let (provider, specs) = match claude_plan {
+    Ok(match claude_plan {
         Some(p) => p,
         None => {
-            let router = BackupPowerRouter::new(Some(resolve_providers(&repo, &store)));
-            router.decompose(&goal).await.map_err(|e| e.to_string())?
+            let router = BackupPowerRouter::new(Some(resolve_providers(repo, store)));
+            router.decompose(goal, context).await.map_err(|e| e.to_string())?
         }
-    };
+    })
+}
+
+#[tauri::command]
+async fn plan_goal(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    goal: String,
+) -> Result<Value, String> {
+    let (repo, _db_path, store) = state.ctx_clone()?;
+    let context = planner_context(&repo, &store);
+    let (provider, reasoning, specs) = route(&repo, &store, &state.usage, &goal, &context).await?;
 
     if specs.is_empty() {
         let _ = app.emit(
@@ -2419,7 +2480,10 @@ async fn plan_goal(
         }));
     }
 
-    let desc = format!("Decomposed by {provider} (awaiting plan approval)");
+    let mut desc = format!("Decomposed by {provider} (awaiting plan approval)");
+    if !reasoning.is_empty() {
+        desc.push_str(&format!("\nReasoning: {reasoning}"));
+    }
     let parent_res = store
         .create_task(&goal, &desc, None)
         .map_err(|e| e.to_string())?;
@@ -2442,6 +2506,7 @@ async fn plan_goal(
             "[agent: {} | strength: {}]\n{}",
             spec.agent, spec.strength, spec.description
         );
+        let child_desc = with_why(child_desc, spec);
         let child_res = store
             .create_task(&spec.title, &child_desc, Some(parent_id))
             .map_err(|e| e.to_string())?;
@@ -2498,16 +2563,18 @@ async fn plan_goal(
     }))
 }
 
-#[tauri::command]
-async fn approve_plan(
-    app: AppHandle,
-    state: State<'_, AppState>,
+/// Starts a goal's open subtasks: Claude's first, Antigravity's only when there are no others.
+fn launch_children(
+    app: &AppHandle,
+    repo: &Path,
+    db_path: &Path,
+    store: &Store,
     parent_id: i64,
-    overrides: Option<String>,
-) -> Result<Value, String> {
-    let (repo, db_path, store) = state.ctx_clone()?;
+    overrides: Option<&str>,
+) -> Result<Vec<i64>, String> {
+    let state = app.state::<AppState>();
     let children = store.list_tasks(None, Some(parent_id)).map_err(|e| e.to_string())?;
-    let override_txt = overrides.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let override_txt = overrides.map(str::trim).filter(|s| !s.is_empty());
 
     let mut claude_children = Vec::new();
     let mut agy_children = Vec::new();
@@ -2541,8 +2608,8 @@ async fn approve_plan(
     for (cid, agent, strength) in to_spawn {
         if spawn_agent_task(
             app.clone(),
-            repo.clone(),
-            db_path.clone(),
+            repo.to_path_buf(),
+            db_path.to_path_buf(),
             store.clone(),
             Arc::clone(&state.pending_ask),
             Arc::clone(&state.running_tasks),
@@ -2557,7 +2624,89 @@ async fn approve_plan(
             spawned.push(cid);
         }
     }
-    emit_state(&app, &repo, &store, &state.usage);
+    emit_state(app, repo, store, &state.usage);
+    Ok(spawned)
+}
+
+/// Once a goal's scouts have all reported, plan the build from what they found and ask to start it.
+async fn plan_after_scouts(app: AppHandle, repo: PathBuf, db_path: PathBuf, store: Store, goal_id: i64) {
+    static BUSY: std::sync::Mutex<Vec<(PathBuf, i64)>> = std::sync::Mutex::new(Vec::new());
+    let Ok(tasks) = store.list_tasks(None, None) else { return };
+    let Some(goal) = tasks.iter().find(|t| t.id == goal_id && t.owner_agent.is_none() && t.status == "open") else { return };
+    let children: Vec<_> = tasks.iter().filter(|t| t.parent_id == Some(goal_id)).collect();
+    let scouted = children.iter().all(|t| magi_runners::is_scout(&t.title) && matches!(t.status.as_str(), "done" | "cancelled"))
+        && children.iter().any(|t| t.status == "done");
+    let key = (repo.clone(), goal_id);
+    {
+        let Ok(mut busy) = BUSY.lock() else { return };
+        if !scouted || busy.contains(&key) {
+            return;
+        }
+        busy.push(key.clone());
+    }
+    let log = |level: &str, msg: String| {
+        let _ = app.emit("magi://log", json!({ "level": level, "lvl": level, "agent": "MAGI", "task_id": goal_id, "title": "PLAN", "msg": msg }));
+    };
+    let reports: String = children
+        .iter()
+        .filter_map(|t| t.summary.as_deref())
+        .map(|r| r.chars().take(4000).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let context = format!(
+        "{}\n\nThe scouting for the current request is done. Return the subtasks that carry it out now, and no scouts.\nScout report:\n{reports}",
+        planner_context(&repo, &store)
+    );
+    log("info", "scouting done, planning the build".to_string());
+    let state = app.state::<AppState>();
+    match route(&repo, &store, &state.usage, &goal.title, &context).await {
+        Ok((_, _, specs)) => {
+            let mut added = Vec::new();
+            for spec in specs.iter().filter(|s| !magi_runners::is_scout(&s.title)) {
+                let desc = format!(
+                    "[agent: {} | strength: {}]\n{}\n\nScout report:\n{reports}",
+                    spec.agent, spec.strength, spec.description
+                );
+                let made = store.create_task(&spec.title, &with_why(desc, spec), Some(goal_id));
+                if made.is_ok_and(|v| v["ok"] == true) {
+                    added.push(format!("{} ({})", spec.title, spec.agent));
+                }
+            }
+            if added.is_empty() {
+                log("warn", "the planner found nothing to build, closing the goal".to_string());
+                let _ = store.close_goal(goal_id);
+                emit_state(&app, &repo, &store, &state.usage);
+            } else {
+                emit_state(&app, &repo, &store, &state.usage);
+                let question = format!("Scouting done. Start the build? {}", added.join("; "));
+                let (tx, rx) = oneshot::channel::<String>();
+                state.pending_ask.lock().await.insert(goal_id, tx);
+                let _ = app.emit("magi://prompt", json!({ "task_id": goal_id, "prompt": question, "options": ["y", "n"] }));
+                log("warn", question);
+                let ans = rx.await.unwrap_or_else(|_| "n".to_string());
+                if matches!(ans.trim().to_lowercase().as_str(), "y" | "yes" | "approve") {
+                    if let Err(e) = launch_children(&app, &repo, &db_path, &store, goal_id, None) {
+                        log("err", e);
+                    }
+                }
+            }
+        }
+        Err(e) => log("err", format!("could not plan the build: {e}")),
+    }
+    if let Ok(mut busy) = BUSY.lock() {
+        busy.retain(|k| k != &key);
+    }
+}
+
+#[tauri::command]
+async fn approve_plan(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    parent_id: i64,
+    overrides: Option<String>,
+) -> Result<Value, String> {
+    let (repo, db_path, store) = state.ctx_clone()?;
+    let spawned = launch_children(&app, &repo, &db_path, &store, parent_id, overrides.as_deref())?;
     Ok(json!({ "ok": true, "spawned": spawned }))
 }
 

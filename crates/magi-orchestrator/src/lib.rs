@@ -374,7 +374,7 @@ impl Orchestrator {
         goal: &str,
     ) -> Result<(String, Task, Vec<Task>), OrchestratorError> {
         let router = BackupPowerRouter::new(Some(load_providers(Some(&self.repo))));
-        let (provider_name, subtasks) = router.decompose(goal).await?;
+        let (provider_name, _, subtasks) = router.decompose(goal, "").await?;
 
         let parent_res = self.store.create_task(
             goal,

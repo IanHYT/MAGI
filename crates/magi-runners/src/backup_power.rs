@@ -89,6 +89,12 @@ pub struct Subtask {
     pub agent: String,
     #[serde(default = "default_strength")]
     pub strength: String,
+    /// One line on why this subtask and this agent.
+    #[serde(default)]
+    pub why: String,
+    /// build, test, docs or scout.
+    #[serde(default)]
+    pub kind: String,
 }
 
 /// Context window requested from Ollama (its default on an 8 GB GPU is 4096).
@@ -174,6 +180,37 @@ fn strip_think_tags(text: &str) -> String {
     text.trim().to_string()
 }
 
+/// Read-only look-around subtasks, by the title the planner is told to use.
+pub fn is_scout(title: &str) -> bool {
+    let title = title.trim_start().to_lowercase();
+    title.starts_with("scout") || title.starts_with("recon")
+}
+
+/// Appended to every planner prompt, local or Claude.
+/// Splits a leading `REASONING:` line off a planner reply, so brackets in it cannot break the JSON.
+pub fn split_reasoning(text: &str) -> (String, String) {
+    let text = strip_think_tags(text);
+    let mut reasoning = String::new();
+    let rest: Vec<&str> = text
+        .lines()
+        .filter(|line| match line.trim().strip_prefix("REASONING:") {
+            Some(r) if reasoning.is_empty() => {
+                reasoning = r.trim().to_string();
+                false
+            }
+            _ => true,
+        })
+        .collect();
+    (reasoning, rest.join("\n"))
+}
+
+pub const PLANNER_CONTEXT_RULE: &str = "You are given the project's file names and earlier requests. \
+The coding agents can read every file themselves, so for a change or bug fix in an existing project return \
+a 'claude' subtask that makes the change. Use a scout only when you cannot tell what to ask for. \
+Unless you reply [], first write one line starting 'REASONING:' saying how you split the work, then the JSON array. \
+Give every object two more keys: 'why' (one short line on why it exists and why that agent) and 'kind' \
+('build', 'test', 'docs' or 'scout').";
+
 pub fn ensure_test_suite_subtask(goal: &str, subtasks: &mut Vec<Subtask>) {
     if subtasks.is_empty() {
         return;
@@ -207,6 +244,8 @@ pub fn ensure_test_suite_subtask(goal: &str, subtasks: &mut Vec<Subtask>) {
             ),
             agent: "antigravity".to_string(),
             strength: "medium".to_string(),
+            why: String::new(),
+            kind: String::new(),
         });
     }
 }
@@ -289,11 +328,19 @@ pub fn extract_json_array(text: &str) -> Result<Vec<Subtask>, BackupPowerError> 
                     "light" | "medium" | "heavy" => raw_strength,
                     _ => "medium".to_string(),
                 };
+                let text = |key: &str| obj.get(key).and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+                let kind = match text("kind").to_lowercase() {
+                    k if matches!(k.as_str(), "build" | "test" | "docs" | "scout") => k,
+                    _ if is_scout(&title) => "scout".to_string(),
+                    _ => String::new(),
+                };
                 out.push(Subtask {
                     title,
                     description,
                     agent,
                     strength,
+                    why: text("why"),
+                    kind,
                 });
             }
         }
@@ -541,7 +588,8 @@ impl BackupPowerRouter {
         Err(BackupPowerError::AllFailed(errors.join("; ")))
     }
 
-    pub async fn decompose(&self, goal: &str) -> Result<(String, Vec<Subtask>), BackupPowerError> {
+    /// `context` is what the planner may read before the request: file names, earlier requests, scout reports.
+    pub async fn decompose(&self, goal: &str, context: &str) -> Result<(String, String, Vec<Subtask>), BackupPowerError> {
         let system = "You are BALTHASAR-1, the router for a multi-agent coding harness. \
             If the user message is casual conversation, a greeting (e.g. 'what's up', 'hi', 'thanks'), \
             or a simple question that needs NO code changes or subagents, reply ONLY with []. \
@@ -553,16 +601,22 @@ impl BackupPowerRouter {
             Otherwise, end with 1 concise test-suite & verification subtask assigned to 'antigravity' (strength 'light' or 'medium' for simple tests). \
             Reply ONLY with a JSON array of objects having keys: 'title' (string), 'description' (string), \
             'agent' ('claude', 'antigravity', or 'local'), and 'strength' ('light', 'medium', or 'heavy'). /no_think";
+        let system = format!("{PLANNER_CONTEXT_RULE} {system}");
         let messages = [ChatMessage {
             role: "user".to_string(),
-            content: goal.to_string(),
+            content: if context.is_empty() {
+                goal.to_string()
+            } else {
+                format!("{context}\n\nCurrent request: {goal}")
+            },
         }];
         let (provider_name, text) = self
-            .chat(&messages, Some(system), 2048, Duration::from_secs(300))
+            .chat(&messages, Some(&system), 2048, Duration::from_secs(300))
             .await?;
-        let mut subtasks = extract_json_array(&text)?;
+        let (reasoning, reply) = split_reasoning(&text);
+        let mut subtasks = extract_json_array(&reply)?;
         ensure_test_suite_subtask(goal, &mut subtasks);
-        Ok((provider_name, subtasks))
+        Ok((provider_name, reasoning, subtasks))
     }
 
     pub async fn summarize_diff(
@@ -743,7 +797,7 @@ mod tests {
         let p = Provider::new("p", url, "", "m");
         let router = BackupPowerRouter::new(Some(vec![p]));
 
-        let (who, tasks) = router.decompose("build feature").await.unwrap();
+        let (who, _, tasks) = router.decompose("build feature", "").await.unwrap();
         assert_eq!(who, "p");
         assert_eq!(tasks.len(), 5);
         assert_eq!(
@@ -753,6 +807,8 @@ mod tests {
                 description: "d1".into(),
                 agent: "claude".into(),
                 strength: "medium".into(),
+                why: String::new(),
+                kind: String::new(),
             }
         );
     }
@@ -774,6 +830,8 @@ mod tests {
                 description: "b".into(),
                 agent: "antigravity".into(),
                 strength: "heavy".into(),
+                why: String::new(),
+                kind: String::new(),
             }
         );
     }
@@ -791,7 +849,7 @@ mod tests {
 
         let url = spawn_mock_server(move |_, _| (200, vec![], payload.clone())).await;
         let router = BackupPowerRouter::new(Some(vec![Provider::new("p", url, "", "m")]));
-        let (_who, tasks) = router.decompose("build snake").await.unwrap();
+        let (_who, _, tasks) = router.decompose("build snake", "").await.unwrap();
         assert_eq!(tasks.len(), 2);
         assert_eq!(tasks[1].agent, "antigravity");
         assert!(tasks[1].title.to_lowercase().contains("test suite"));
@@ -805,12 +863,16 @@ mod tests {
                 description: "Read relevant files and summarize via post_update".into(),
                 agent: "claude".into(),
                 strength: "light".into(),
+                why: String::new(),
+                kind: String::new(),
             },
             Subtask {
                 title: "Recon: check egg hatch flow".into(),
                 description: "Inspect codegraph and report dependencies".into(),
                 agent: "antigravity".into(),
                 strength: "medium".into(),
+                why: String::new(),
+                kind: String::new(),
             },
         ];
         ensure_test_suite_subtask("refactor huge roblox repo", &mut tasks);
