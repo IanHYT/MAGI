@@ -204,6 +204,32 @@ pub fn split_reasoning(text: &str) -> (String, String) {
     (reasoning, rest.join("\n"))
 }
 
+/// Words that keep a question with the human however the model feels about it.
+fn needs_human(question: &str, options: &[String]) -> bool {
+    const RISKY: &[&str] = &[
+        "delet", "remov", "drop", "overwrit", "wipe", "reset", "migrat", "data", "password", "secret", "token",
+        "key", "auth", "secur", "pay", "money", "cost", "purchas", "deploy", "publish", "push", "production", "install",
+    ];
+    let text = format!("{question} {}", options.join(" ")).to_lowercase();
+    let risky = text
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|word| RISKY.iter().any(|stem| word.starts_with(stem)));
+    // The plain approve/changes/reject gate is a permission request, not a design choice.
+    risky || options.iter().any(|o| matches!(o.to_lowercase().as_str(), "approve" | "reject"))
+}
+
+fn parse_choice(text: &str, count: usize) -> Option<(usize, String)> {
+    let text = strip_think_tags(text);
+    let json = &text[text.find('{')?..=text.rfind('}')?];
+    let value: Value = serde_json::from_str(json).ok()?;
+    if value.get("ask_user")?.as_bool()? {
+        return None;
+    }
+    let choice = value.get("choice")?.as_u64()? as usize;
+    let reason = value.get("reason").and_then(|r| r.as_str()).unwrap_or("").replace('\n', " ");
+    (1..=count).contains(&choice).then(|| (choice - 1, reason))
+}
+
 pub const PLANNER_CONTEXT_RULE: &str = "You are given the project's file names and earlier requests. \
 The coding agents can read every file themselves, so for a change or bug fix in an existing project return \
 a 'claude' subtask that makes the change. Use a scout only when you cannot tell what to ask for. \
@@ -619,6 +645,29 @@ impl BackupPowerRouter {
         Ok((provider_name, reasoning, subtasks))
     }
 
+    /// Lets the local model settle an agent's taste question. `None` means the human should answer.
+    /// Returns the chosen option's index and a one-line reason.
+    pub async fn choose(&self, question: &str, options: &[String]) -> Option<(usize, String)> {
+        if needs_human(question, options) {
+            return None;
+        }
+        let system = "An AI coding agent is waiting for an answer. Decide it yourself ONLY if it is a matter of taste or \
+            routine design, such as layout, colours, wording or naming, that is easy to change later. \
+            Leave it to the human if it could lose or change data, costs money, touches security or accounts, \
+            changes what is being built, or needs facts only the human has. \
+            Reply ONLY with JSON: {\"ask_user\": true or false, \"choice\": option number, \"reason\": \"one short line\"}. /no_think";
+        let list: Vec<String> = options.iter().enumerate().map(|(i, o)| format!("{}. {o}", i + 1)).collect();
+        let messages = [ChatMessage {
+            role: "user".to_string(),
+            content: format!("Question: {question}\nOptions:\n{}", list.join("\n")),
+        }];
+        let (_, text, _) = self
+            .chat_with_options(&messages, Some(system), 300, Duration::from_secs(600), Some(false))
+            .await
+            .ok()?;
+        parse_choice(&text, options.len())
+    }
+
     pub async fn summarize_diff(
         &self,
         stat: &str,
@@ -639,6 +688,17 @@ impl BackupPowerRouter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_harmless_choices_skip_the_human() {
+        let opts = |a: &str, b: &str| vec![a.to_string(), b.to_string()];
+        assert!(!needs_human("How should the buttons look?", &opts("Rounded", "Square")));
+        assert!(needs_human("Old notes are in the way", &opts("Delete them", "Keep them")));
+        assert!(needs_human("Plan ready", &opts("approve", "reject")));
+        assert_eq!(parse_choice(r#"ok {"ask_user": false, "choice": 2, "reason": "cleaner"}"#, 2), Some((1, "cleaner".into())));
+        assert_eq!(parse_choice(r#"{"ask_user": true, "choice": 1}"#, 2), None);
+        assert_eq!(parse_choice(r#"{"ask_user": false, "choice": 3}"#, 2), None);
+    }
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};

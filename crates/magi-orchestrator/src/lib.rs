@@ -424,6 +424,16 @@ impl Orchestrator {
             &format!("task #{} is {}: {question}", task.id, task.status),
         );
 
+        if task.status == "needs_input" && self.setting_on("local_decides")? {
+            if let Some((picked, reason)) = self.local_choice(question, &options).await {
+                let choice = options[picked].clone();
+                let line = format!("local model chose \"{choice}\" for task #{}: {question} ({reason})", task.id);
+                (self.say)("warn", &line);
+                self.record_decision(&line);
+                return Ok((choice, Some(format!("Decided by the local model: {reason}"))));
+            }
+        }
+
         let prompt = format!("decision {options:?} [optional note after ':'] > ");
         loop {
             let raw = (self.ask)(prompt.clone()).await;
@@ -431,6 +441,27 @@ impl Orchestrator {
                 return Ok(answer);
             }
             (self.say)("warn", &format!("choose one of {options:?}"));
+        }
+    }
+
+    /// Only ever asks the model on this machine, with the one picked in the app.
+    async fn local_choice(&self, question: &str, options: &[String]) -> Option<(usize, String)> {
+        let mut providers = load_providers(Some(&self.repo));
+        providers.retain(|p| p.name == "ollama");
+        if let Ok(Some(model)) = self.store.get_meta("ollama_model") {
+            if !model.trim().is_empty() {
+                providers.iter_mut().for_each(|p| p.model = model.trim().to_string());
+            }
+        }
+        BackupPowerRouter::new(Some(providers)).choose(question, options).await
+    }
+
+    /// Keeps every choice made without the human where they can read it.
+    fn record_decision(&self, line: &str) {
+        use std::io::Write;
+        let path = self.repo.join(".harness").join("decisions.md");
+        if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            let _ = writeln!(file, "- {line}");
         }
     }
 
