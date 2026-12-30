@@ -442,6 +442,8 @@ fn list_git_branches(repo: &Path) -> Vec<Value> {
         .collect()
 }
 
+mod plan;
+
 fn coordinator_mode(store: &Store) -> String {
     match store.get_meta("coordinator_mode").ok().flatten().as_deref() {
         Some("claude") => "claude".to_string(),
@@ -587,6 +589,7 @@ fn state_snapshot(
         "repo": repo.to_string_lossy(),
         "power_mode": power_mode,
         "coordinator_mode": coordinator_mode(store),
+        "run_mode": plan::run_mode(store),
         "ollama_model": ollama_model,
         "codegraph_indexed": repo.join(".codegraph").exists(),
         "auto_codegraph": auto_codegraph_enabled(store),
@@ -649,9 +652,15 @@ fn build_orchestrator_with(
     };
     runners.insert("antigravity".to_string(), Arc::new(agy_runner));
 
+    let tests_failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let tests_failed_say = Arc::clone(&tests_failed);
+    let mode_store = Store::open(db_path).map_err(|e| e.to_string())?;
     let app_say = app.clone();
     let usage_say = Arc::clone(&usage);
     let say: SayFn = Arc::new(move |level: &str, msg: &str| {
+        if level == "err" && msg.starts_with("tests (") {
+            tests_failed_say.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         if msg.contains("finished: turns=") {
             record_claude_result_line(&usage_say, msg);
         }
@@ -675,7 +684,13 @@ fn build_orchestrator_with(
     let ask: AskFn = Arc::new(move |prompt: String| -> Pin<Box<dyn Future<Output = String> + Send>> {
         let app_ask = app_ask.clone();
         let pending_ask = Arc::clone(&pending_ask);
+        let auto_merge = prompt.starts_with("merge ")
+            && !tests_failed.load(std::sync::atomic::Ordering::Relaxed)
+            && plan::run_mode(&mode_store) == "auto";
         Box::pin(async move {
+            if auto_merge {
+                return "y".to_string();
+            }
             let (tx, rx) = oneshot::channel::<String>();
             {
                 let mut guard = pending_ask.lock().await;
@@ -789,35 +804,39 @@ fn spawn_agent_task(
     let pending_ask_bg = Arc::clone(&pending_ask);
     let running_cleanup = Arc::clone(&running_tasks);
     let handle = tauri::async_runtime::spawn(async move {
-        // Pre-edit repository permission gate
-        let (tx, rx) = oneshot::channel::<String>();
-        {
-            let mut guard = pending_ask.lock().await;
-            guard.insert(task_id, tx);
-        }
-        let perm_msg = format!(
-            "Permission: allow {agent_bg} ({chosen_model}) to create worktree & edit files in {repo_label}?"
-        );
-        let _ = app_bg.emit(
-            "magi://prompt",
-            json!({
-                "task_id": task_id,
-                "prompt": perm_msg,
-                "options": ["y", "n"],
-            }),
-        );
-        let _ = app_bg.emit(
-            "magi://log",
-            json!({
-                "level": "warn",
-                "lvl": "warn",
-                "agent": "GATE",
-                "task_id": task_id,
-                "title": format!("#{task_id}"),
-                "msg": perm_msg,
-            }),
-        );
-        let ans = rx.await.unwrap_or_else(|_| "n".to_string());
+        let ans = if plan::run_mode(&store) != "ask" {
+            "y".to_string()
+        } else {
+            // Pre-edit repository permission gate
+            let (tx, rx) = oneshot::channel::<String>();
+            {
+                let mut guard = pending_ask.lock().await;
+                guard.insert(task_id, tx);
+            }
+            let perm_msg = format!(
+                "Permission: allow {agent_bg} ({chosen_model}) to create worktree & edit files in {repo_label}?"
+            );
+            let _ = app_bg.emit(
+                "magi://prompt",
+                json!({
+                    "task_id": task_id,
+                    "prompt": perm_msg,
+                    "options": ["y", "n"],
+                }),
+            );
+            let _ = app_bg.emit(
+                "magi://log",
+                json!({
+                    "level": "warn",
+                    "lvl": "warn",
+                    "agent": "GATE",
+                    "task_id": task_id,
+                    "title": format!("#{task_id}"),
+                    "msg": perm_msg,
+                }),
+            );
+    rx.await.unwrap_or_else(|_| "n".to_string())
+        };
         if !matches!(ans.trim().to_lowercase().as_str(), "y" | "yes" | "approve") {
             let _ = app_bg.emit(
                 "magi://log",
@@ -2552,8 +2571,13 @@ async fn plan_goal(
         }),
     );
     emit_state(&app, &repo, &store, &state.usage);
+    let auto = plan::run_mode(&store) == "auto";
+    if auto {
+        approve_plan(app.clone(), state.clone(), parent_id, None).await?;
+    }
     Ok(json!({
         "ok": true,
+        "auto": auto,
         "provider": provider,
         "chat_only": false,
         "task": parent,
@@ -2594,6 +2618,9 @@ fn launch_children(
         }
         if agent == "claude" {
             claude_children.push((ch.id, agent, strength));
+        } else if agent == "local" {
+            // No agent runner drives the local model, so these would never start.
+            claude_children.push((ch.id, "claude".to_string(), "light".to_string()));
         } else if agent == "antigravity" {
             agy_children.push((ch.id, agent, strength));
         }
@@ -2678,13 +2705,17 @@ async fn plan_after_scouts(app: AppHandle, repo: PathBuf, db_path: PathBuf, stor
                 emit_state(&app, &repo, &store, &state.usage);
             } else {
                 emit_state(&app, &repo, &store, &state.usage);
-                let question = format!("Scouting done. Start the build? {}", added.join("; "));
-                let (tx, rx) = oneshot::channel::<String>();
-                state.pending_ask.lock().await.insert(goal_id, tx);
-                let _ = app.emit("magi://prompt", json!({ "task_id": goal_id, "prompt": question, "options": ["y", "n"] }));
-                log("warn", question);
-                let ans = rx.await.unwrap_or_else(|_| "n".to_string());
-                if matches!(ans.trim().to_lowercase().as_str(), "y" | "yes" | "approve") {
+                // Auto mode starts the build without asking.
+                let go = plan::run_mode(&store) == "auto" || {
+                    let question = format!("Scouting done. Start the build? {}", added.join("; "));
+                    let (tx, rx) = oneshot::channel::<String>();
+                    state.pending_ask.lock().await.insert(goal_id, tx);
+                    let _ = app.emit("magi://prompt", json!({ "task_id": goal_id, "prompt": question, "options": ["y", "n"] }));
+                    log("warn", question);
+                    let ans = rx.await.unwrap_or_else(|_| "n".to_string());
+                    matches!(ans.trim().to_lowercase().as_str(), "y" | "yes" | "approve")
+                };
+                if go {
                     if let Err(e) = launch_children(&app, &repo, &db_path, &store, goal_id, None) {
                         log("err", e);
                     }
@@ -2871,6 +2902,9 @@ pub fn run() {
             set_token_savers,
             graph_lookup,
             set_coordinator_mode,
+            plan::set_run_mode,
+            plan::save_plan,
+            plan::revise_plan,
             index_codegraph,
             run_repo_preview,
             quick_chat,

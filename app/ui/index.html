@@ -652,6 +652,75 @@
     border-color: var(--yellow);
   }
 
+  /* ================= PLAN REVIEW (inside #drawer) ================= */
+  #d-log .pr-step { margin: 0 0 8px; }
+  .pr-desc { white-space: pre-wrap; max-height: 84px; overflow-y: auto; margin-bottom: 6px; }
+  .pr-title { font-weight: bold; margin-bottom: 3px; }
+  .pr-why { opacity: .8; margin-bottom: 6px; }
+  #d-log .pr-in {
+    display: block;
+    width: 100%;
+    margin: 2px 0 6px;
+    background: var(--amber-panel);
+    border: 2px solid var(--amber);
+    color: var(--amber);
+    font: 11px 'Lucida Console', monospace;
+    padding: 4px 6px;
+    resize: vertical;
+  }
+  #d-log .pr-in:focus { border-color: var(--mint); outline: none; }
+  body.theme-normal #d-log .pr-in {
+    background: #242424;
+    border: 1px solid #3a3a3a;
+    border-radius: 7px;
+    color: #ececec;
+    font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
+  }
+
+  /* ---- run-mode picker ---- */
+  #balthasar-pane .b-head { flex-wrap: wrap; row-gap: 5px; }
+  #b-head-title { flex-basis: 100%; white-space: nowrap; }
+  #balthasar-pane .b-head > div { flex-basis: 100%; min-width: 0; }
+  .run-wrap { position: relative; }
+  #btn-run-mode { font-size: 9px; padding: 2px 6px; white-space: nowrap; letter-spacing: 0; }
+  #run-menu {
+    position: absolute;
+    top: calc(100% + 4px);
+    right: 0;
+    z-index: 25;
+    width: 300px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 5px;
+    background: #000;
+    border: 2px solid var(--amber);
+    letter-spacing: 0;
+  }
+  #run-menu[hidden] { display: none; }
+  #run-menu button { white-space: normal; text-align: left; font-size: 10.5px; font-weight: bold; padding: 5px 7px; }
+  #run-menu button small { display: block; margin-top: 2px; font-size: 9px; font-weight: normal; color: inherit; opacity: .85; }
+  #run-menu button[aria-checked="true"] { background: var(--amber); color: #000; }
+  #run-hint {
+    padding: 4px 9px;
+    font-size: 9px;
+    color: var(--mint);
+    background: #070400;
+    border-bottom: 1px solid #4a2900;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  body.theme-normal #run-menu { background: #222222; border: 1px solid #3d3d3d; border-radius: 9px; }
+  body.theme-normal #run-menu button[aria-checked="true"] { background: #d97757; border-color: #d97757; color: #fff; }
+  body.theme-normal #run-hint {
+    background: #1e1e1e;
+    border-bottom-color: #303030;
+    color: #9a9a9a;
+    font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
+    font-size: 10px;
+  }
+
   #diag-bar {
     border-bottom: 1px solid #4a2900;
     background: #070400;
@@ -2262,8 +2331,17 @@
         <div style="display:flex;gap:4px;align-items:center">
           <button id="btn-coord-mode" title="Switch coordinator between Local LLM and Claude Code" style="font-size:9px;padding:2px 6px;">Mode: Local</button>
           <select id="b-model-select" title="Select local Ollama model"></select>
+          <div class="run-wrap">
+            <button id="btn-run-mode" aria-haspopup="menu" aria-expanded="false">Run: Ask each gate &#9662;</button>
+            <div id="run-menu" role="menu" hidden>
+              <button role="menuitemradio" data-run-mode="review">Review plan<small>Approve the plan once; agents start on their own. Merges still ask.</small></button>
+              <button role="menuitemradio" data-run-mode="ask">Ask each gate<small>Approve the plan, then each agent start and each merge.</small></button>
+              <button role="menuitemradio" data-run-mode="auto">Auto<small>Starts and merges itself; stops for questions and failures.</small></button>
+            </div>
+          </div>
         </div>
       </div>
+      <div id="run-hint"></div>
       <div id="b-chat-log"></div>
       <div class="b-composer">
         <textarea id="b-chat-in" rows="3" placeholder="Describe what you want to build or ask BALTHASAR-1... (Enter to chat, Shift+Enter for newline)"></textarea>
@@ -2418,10 +2496,45 @@ function updateClock() {
 updateClock();
 setInterval(updateClock, 1000);
 
+// ==================== RUN MODE PICKER ====================
+const RUN_MODES = {
+  review: { label: 'Review plan', hint: 'Approve the plan once; agents start on their own. Merges still ask.' },
+  ask: { label: 'Ask each gate', hint: 'Approve the plan, then each agent start and each merge.' },
+  auto: { label: 'Auto', hint: 'Starts and merges itself; stops for questions and failures.' },
+};
+let runMode = 'ask';
+function renderRunMode(mode) {
+  runMode = RUN_MODES[mode] ? mode : 'ask';
+  $('btn-run-mode').textContent = `Run: ${RUN_MODES[runMode].label} \u25BE`;
+  $('run-hint').textContent = RUN_MODES[runMode].hint;
+  document.querySelectorAll('#run-menu [data-run-mode]').forEach(b => b.setAttribute('aria-checked', String(b.dataset.runMode === runMode)));
+}
+function toggleRunMenu(open) {
+  $('run-menu').hidden = !open;
+  $('btn-run-mode').setAttribute('aria-expanded', String(open));
+}
+$('btn-run-mode').addEventListener('click', () => toggleRunMenu($('run-menu').hidden));
+document.addEventListener('click', async e => {
+  const item = e.target.closest('[data-run-mode]');
+  if (item || !e.target.closest('.run-wrap')) toggleRunMenu(false);
+  if (!item) return;
+  const before = runMode;
+  renderRunMode(item.dataset.runMode);
+  if (!window.MAGI_BRIDGE.isTauri) return;
+  try {
+    await window.MAGI_BRIDGE.invoke('set_run_mode', { mode: runMode });
+  } catch (err) {
+    renderRunMode(before);
+    termLog('MAGI', 'MODE', 'set_run_mode failed: ' + err, 'err');
+  }
+});
+document.addEventListener('keydown', e => { if (e.key === 'Escape') toggleRunMenu(false); });
+
 // ==================== SHARED RIGHT SLIDE-OUT DRAWER ====================
 let drawerTarget = null; // { kind: 'tree'|'magi', ref: ... }
 
 function openDrawerForTree(treeEl) {
+  if (treeEl.taskId != null && pendingPlan(treeEl.taskId)) { openPlanReview(treeEl.taskId); return; }
   drawerTarget = { kind: 'tree', ref: treeEl };
   $('drawer').classList.add('open');
   document.body.classList.add('drawer-open');
@@ -2448,6 +2561,10 @@ let planReviewData = null;
 
 function refreshDrawer() {
   if (!drawerTarget) return;
+  const isPlan = drawerTarget.kind === 'plan_review';
+  $('d-in').placeholder = isPlan ? 'e.g. give 1.2 a stronger model; 1.3 needs no testing' : 'message this agent...';
+  $('d-send').textContent = isPlan ? 'change plan' : 'send';
+  $('d-send').disabled = false;
   const metaEl = $('d-meta');
   const ctxEl = $('d-ctx');
   const optsEl = $('d-opts');
@@ -2491,17 +2608,8 @@ function refreshDrawer() {
     }
 
     renderLogList(logEl, el.logs);
-  } else if (drawerTarget.kind === 'plan_review' && planReviewData) {
-    $('d-title').textContent = `DELEGATION PLAN #${planReviewData.parentId}`;
-    metaEl.classList.remove('show');
-    metaEl.innerHTML = '';
-    ctxEl.className = 'warn';
-    ctxEl.textContent = planReviewData.planPath || 'Review plan — type overrides below, then Approve & Run Plan.';
-    optsEl.innerHTML = '<button data-plan-opt="approve" class="opt-ok">Approve & Run Plan</button><button data-plan-opt="cancel" class="opt-bad">Cancel Plan</button>';
-    const ovBlock = planReviewData.overrides
-      ? `<div class="warn" style="margin-top:10px;border-top:1px solid #555;padding-top:8px;"><b>OVERRIDES QUEUED:</b>\n${escapeHtml(planReviewData.overrides)}</div>`
-      : '';
-    logEl.innerHTML = `<div style="white-space:pre-wrap;font-size:11px;">${escapeHtml(planReviewData.planMd || '')}</div>${ovBlock}`;
+  } else if (isPlan && planReviewData) {
+    renderPlanReview();
   } else if (drawerTarget.kind === 'branches') {
     $('d-title').textContent = `GIT BRANCHES (${LIVE_BRANCHES.length})`;
     metaEl.classList.remove('show');
@@ -2658,6 +2766,232 @@ function escapeHtml(str) {
     .replace(/"/g, '&quot;');
 }
 
+// ==================== PLAN REVIEW ====================
+// Read from the stored tasks each time, so it survives closing the drawer and restarting.
+const PLAN_AGENTS = { claude: 'CLAUDE CODE', antigravity: 'ANTIGRAVITY', local: 'LOCAL LLM (runs on Claude)' };
+const PLAN_MODELS = {
+  claude: { light: 'haiku', medium: 'sonnet', heavy: 'opus' },
+  antigravity: { light: 'gemini hydrogen', medium: 'gemini carbon', heavy: 'gemini neon' },
+  local: { light: 'haiku', medium: 'haiku', heavy: 'haiku' },
+};
+const PLAN_EFFORTS = { light: 'LIGHT', medium: 'MEDIUM', heavy: 'HEAVY' };
+const STARTED_PLANS = new Set();
+
+function parseStep(task) {
+  let body = String(task.description || '');
+  let agent = 'claude', strength = 'medium', why = '';
+  const head = body.match(/^\[agent: *(\w+) *\| *strength: *(\w+)\]\n?/i);
+  if (head) {
+    agent = PLAN_AGENTS[head[1].toLowerCase()] ? head[1].toLowerCase() : 'claude';
+    strength = PLAN_EFFORTS[head[2].toLowerCase()] ? head[2].toLowerCase() : 'medium';
+    body = body.slice(head[0].length);
+  }
+  const w = body.lastIndexOf('\nWhy: ');
+  if (w >= 0) { why = body.slice(w + 6).trim(); body = body.slice(0, w); }
+  return { id: task.id, title: task.title, agent, strength, description: body.trim(), why };
+}
+
+// The goal and its steps, when nothing under it has started yet (finished scouting aside).
+function pendingPlan(goalId) {
+  const goal = LIVE_TASKS.find(t => t.id === goalId);
+  if (!goal || goal.parent_id != null || goal.owner_agent || STARTED_PLANS.has(goalId)) return null;
+  const kids = LIVE_TASKS.filter(t => t.parent_id === goalId).sort((a, b) => a.id - b.id);
+  const waiting = k => k.status === 'open' && !k.owner_agent && !LIVE_PROMPTS.has(k.id);
+  const scouted = k => k.status === 'done' && /^(scout|recon)/i.test(k.title);
+  const open = kids.filter(waiting);
+  if (!open.length || !kids.every(k => waiting(k) || scouted(k))) return null;
+  return { goal, open };
+}
+
+function openPlanReview(goalId) {
+  if (!planReviewData || planReviewData.parentId !== goalId) {
+    planReviewData = { parentId: goalId, overrides: '', editing: null, draft: null, busy: '', error: '', note: '' };
+  }
+  drawerTarget = { kind: 'plan_review', ref: goalId };
+  $('drawer').classList.add('open');
+  document.body.classList.add('drawer-open');
+  refreshDrawer();
+}
+
+function renderPlanReview() {
+  const d = planReviewData;
+  const plan = pendingPlan(d.parentId);
+  const logEl = $('d-log');
+  if (!plan) {
+    planReviewData = null;
+    closeDrawer();
+    return;
+  }
+  // A state refresh must not rebuild the form someone is typing in.
+  if (d.editing != null && logEl.contains(document.activeElement) && document.activeElement.dataset.planField) return;
+  const top = logEl.scrollTop;
+  const steps = plan.open.map(parseStep);
+  d.steps = steps;
+  const desc = String(plan.goal.description || '');
+  const planner = (desc.match(/^Decomposed by (\S+)/) || [])[1] || 'unknown';
+  const reasoning = (desc.split('\nReasoning: ')[1] || '').trim();
+  const noBuild = !steps.some(x => !/^(scout|recon)|\b(test|tests|verify|verification|document|docs|readme)\b/i.test(x.title));
+
+  $('d-title').textContent = `PLAN REVIEW ${taskNumber(plan.goal)}`;
+  $('d-meta').classList.add('show');
+  $('d-meta').innerHTML =
+    `<span>GOAL:</span><span>${escapeHtml(plan.goal.title)}</span>` +
+    `<span>PLANNER:</span><span>${escapeHtml(planner)}</span>` +
+    `<span>STEPS:</span><span>${steps.length} // nothing runs until you start</span>`;
+
+  const ctx = $('d-ctx');
+  ctx.className = d.error || noBuild ? 'err' : 'warn';
+  ctx.innerHTML = d.busy ? `<span class="magi-spin"></span>${escapeHtml(d.busy)}`
+    : d.error ? escapeHtml(d.error)
+    : noBuild ? '<b>&#9888; NO STEP LOOKS LIKE IT BUILDS THE FEATURE.</b><br>Every step tests, documents or reads.'
+    : d.note ? escapeHtml(d.note)
+    : 'WAITING FOR YOU: check the split, then start work.';
+
+  const off = d.busy || d.editing != null ? ' disabled' : '';
+  $('d-opts').innerHTML =
+    `<button data-plan-opt="approve" class="opt-ok" style="flex:2"${off}>Start work</button>` +
+    `<button data-plan-opt="cancel" class="opt-bad" style="flex:1"${d.busy ? ' disabled' : ''}>Discard</button>` +
+    `<button data-plan-opt="note"${off} title="Pass the text in the box below to the agents without changing the plan">Send box as note</button>`;
+  $('d-send').disabled = Boolean(off);
+
+  const pick = (field, map, cur) =>
+    `<select class="pr-in" data-plan-field="${field}">` +
+    Object.entries(map).map(([v, l]) => `<option value="${v}"${v === cur ? ' selected' : ''}>${l}</option>`).join('') +
+    '</select>';
+  const card = (x, i) => {
+    const number = x.id != null ? taskNumber(x) : '(new)';
+    if (d.editing === i) {
+      const f = d.draft;
+      return `<div class="b-msg user pr-step"><div class="b-msg-head">${number} // EDITING</div>` +
+        `TITLE<input class="pr-in" data-plan-field="title" value="${escapeHtml(f.title)}">` +
+        `<div style="display:flex;gap:6px"><div style="flex:1">AGENT${pick('agent', { claude: PLAN_AGENTS.claude, antigravity: PLAN_AGENTS.antigravity }, f.agent)}</div>` +
+        `<div style="flex:1">EFFORT${pick('strength', PLAN_EFFORTS, f.strength)}</div></div>` +
+        `INSTRUCTIONS<textarea class="pr-in" rows="6" data-plan-field="description">${escapeHtml(f.description)}</textarea>` +
+        `<div class="setting-row"><button data-plan-opt="save">Save step</button><button data-plan-opt="revert">Cancel edit</button></div></div>`;
+    }
+    return `<div class="b-msg pr-step"><div class="b-msg-head">${number} // ${PLAN_AGENTS[x.agent]} // ${PLAN_EFFORTS[x.strength]} (${PLAN_MODELS[x.agent][x.strength]})</div>` +
+      `<div class="pr-title">${escapeHtml(x.title)}</div>` +
+      (x.why ? `<div class="pr-why">WHY: ${escapeHtml(x.why)}</div>` : '') +
+      `<div class="pr-desc">${escapeHtml(x.description)}</div>` +
+      `<div class="setting-row"><button data-plan-opt="comment" data-i="${i}"${off}>comment</button><button data-plan-opt="edit" data-i="${i}"${off}>edit</button><button data-plan-opt="remove" data-i="${i}"${off}>remove</button></div></div>`;
+  };
+  const cards = steps.map(card);
+  if (d.editing === steps.length) cards.push(card(d.draft, steps.length));
+
+  logEl.innerHTML =
+    (reasoning ? `<div class="b-msg sys pr-step"><div class="b-msg-head">WHY THIS SPLIT // PLANNER REASONING</div>${escapeHtml(reasoning)}</div>` : '') +
+    cards.join('') +
+    `<div class="setting-row"><button data-plan-opt="add"${off}>+ Add step</button></div>` +
+    (d.overrides ? `<div class="b-msg user pr-step"><div class="b-msg-head">NOTES TO AGENTS</div>${escapeHtml(d.overrides)}</div>` : '');
+  logEl.scrollTop = top;
+}
+
+// Runs one change to the plan, showing progress and keeping the plan if it fails.
+async function changePlan(busy, command, args) {
+  const d = planReviewData;
+  d.busy = busy;
+  d.error = '';
+  d.note = '';
+  refreshDrawer();
+  let ok = false;
+  try {
+    const res = await window.MAGI_BRIDGE.invoke(command, { parentId: d.parentId, ...args });
+    d.note = (res && res.note) || '';
+    ok = true;
+    d.editing = null;
+  } catch (err) {
+    d.error = String(err);
+  }
+  await syncLiveState();
+  d.busy = '';
+  refreshDrawer();
+  return ok;
+}
+
+const savePlan = steps => changePlan('Saving the plan…', 'save_plan', { steps });
+
+async function planAction(btn) {
+  const d = planReviewData;
+  const op = btn.dataset.planOpt;
+  const i = Number(btn.dataset.i);
+  const pid = d.parentId;
+  if (op === 'approve' || op === 'cancel') {
+    btn.disabled = true;
+    try {
+      if (op === 'cancel') {
+        await window.MAGI_BRIDGE.invoke('kill_task_tree', { taskId: pid });
+      } else if (LIVE_PROMPTS.has(pid)) {
+        // After scouting the app is already waiting on a yes for this goal.
+        LIVE_PROMPTS.delete(pid);
+        STARTED_PLANS.add(pid);
+        await window.MAGI_BRIDGE.invoke('answer_prompt', { taskId: pid, answer: 'y' });
+      } else {
+        STARTED_PLANS.add(pid);
+        await window.MAGI_BRIDGE.invoke('approve_plan', { parentId: pid, overrides: d.overrides || null });
+      }
+      termLog('MAGI', 'PLAN', `${op === 'approve' ? 'started' : 'discarded'} ${taskNumber({ id: pid })}`, op === 'approve' ? 'ok' : 'warn');
+      planReviewData = null;
+      closeDrawer();
+      await syncLiveState();
+    } catch (err) {
+      STARTED_PLANS.delete(pid);
+      termLog('MAGI', 'PLAN ERR', String(err), 'err');
+      if (planReviewData) { d.error = String(err); refreshDrawer(); }
+    }
+    return;
+  }
+  if (op === 'comment') {
+    $('d-in').value = `${taskNumber(d.steps[i]).slice(1)}: `;
+    $('d-in').focus();
+    return;
+  }
+  if (op === 'note') {
+    const val = $('d-in').value.trim();
+    if (!val) { d.error = 'Type the note in the box below first.'; }
+    else { d.overrides = d.overrides ? `${d.overrides}\n- ${val}` : `- ${val}`; $('d-in').value = ''; d.error = ''; }
+    refreshDrawer();
+    return;
+  }
+  if (op === 'remove') {
+    await savePlan(d.steps.filter((_, k) => k !== i));
+    return;
+  }
+  if (op === 'save') {
+    if (!d.draft.title.trim()) return;
+    const steps = d.steps.slice();
+    steps[d.editing] = d.draft;
+    document.activeElement.blur();
+    await savePlan(steps);
+    return;
+  }
+  if (op === 'edit') { d.editing = i; d.draft = { ...d.steps[i] }; }
+  else if (op === 'add') {
+    d.editing = d.steps.length;
+    d.draft = { title: '', agent: 'claude', strength: 'medium', description: '', why: 'Added by you.' };
+  } else if (op === 'revert') d.editing = null;
+  else return;
+  document.activeElement.blur();
+  refreshDrawer();
+  if (d.editing != null) $('d-log').querySelector('[data-plan-field]').scrollIntoView({ block: 'nearest' });
+}
+
+async function revisePlan(feedback) {
+  const d = planReviewData;
+  if (d.busy || d.editing != null) return;
+  const plan = JSON.stringify(d.steps.map(({ id, ...step }) => ({ number: taskNumber({ id }).slice(1), ...step })));
+  const ok = await changePlan('The planner is changing the plan…', 'revise_plan', { feedback, plan });
+  if (!ok) $('d-in').value = feedback;
+}
+
+$('d-log').addEventListener('input', e => {
+  const f = e.target.dataset.planField;
+  if (f && planReviewData && planReviewData.draft) planReviewData.draft[f] = e.target.value;
+});
+$('d-log').addEventListener('click', e => {
+  const b = e.target.closest('button[data-plan-opt]');
+  if (b && drawerTarget && drawerTarget.kind === 'plan_review' && planReviewData) planAction(b);
+});
+
 $('d-opts').onclick = e => {
   if (!drawerTarget) return;
   if (e.target.dataset.escalate === 'haiku' && drawerTarget.kind === 'tree') {
@@ -2713,30 +3047,8 @@ $('d-opts').onclick = e => {
     return;
   }
 
-  const planOpt = e.target.dataset.planOpt;
-  if (planOpt && drawerTarget.kind === 'plan_review' && planReviewData) {
-    const pid = planReviewData.parentId;
-    const ov = planReviewData.overrides || null;
-    e.target.disabled = true;
-    if (planOpt === 'approve') {
-      window.MAGI_BRIDGE.invoke('approve_plan', { parentId: pid, overrides: ov })
-        .then(res => {
-          termLog('MAGI', 'PLAN', `approved ${taskNumber({ id: pid })} (spawned: ${(res.spawned || []).length})`, 'ok');
-          planReviewData = null;
-          closeDrawer();
-          syncLiveState();
-        })
-        .catch(err => termLog('MAGI', 'PLAN ERR', String(err), 'err'));
-    } else if (planOpt === 'cancel') {
-      window.MAGI_BRIDGE.invoke('kill_task_tree', { taskId: pid })
-        .then(() => {
-          termLog('MAGI', 'PLAN', `cancelled plan ${taskNumber({ id: pid })}`, 'warn');
-          planReviewData = null;
-          closeDrawer();
-          syncLiveState();
-        })
-        .catch(err => termLog('MAGI', 'PLAN ERR', String(err), 'err'));
-    }
+  if (e.target.dataset.planOpt && drawerTarget.kind === 'plan_review' && planReviewData) {
+    planAction(e.target);
     return;
   }
 
@@ -2841,11 +3153,8 @@ function sendChat() {
       setTimeout(() => el.say('ack, noted: ' + val), 650);
     }
   } else if (drawerTarget.kind === 'plan_review' && planReviewData) {
-    planReviewData.overrides = planReviewData.overrides
-      ? `${planReviewData.overrides}\n- ${val}`
-      : `- ${val}`;
-    termLog('USER', 'OVERRIDE', val, 'you');
-    refreshDrawer();
+    if (planReviewData.busy || planReviewData.editing != null) input.value = val;
+    else revisePlan(val);
   } else {
     const k = drawerTarget.ref;
     magiSay(k, 'you: ' + val, 'you');
@@ -3472,21 +3781,10 @@ async function planWithBalthasar() {
       return;
     }
     const count = (res && Array.isArray(res.subtasks)) ? res.subtasks.length : 0;
-    appendBalthasarMsg('', `BALTHASAR • 1 (${provider})`, `Created plan ${taskNumber(res.task)} (${count} subtasks) — review & approve in the drawer before launching.`);
     bTree.finishOk(provider);
-    if (res && res.plan_md) {
-      planReviewData = {
-        parentId: res.task.id,
-        planMd: res.plan_md,
-        planPath: res.plan_path || '',
-        overrides: '',
-      };
-      drawerTarget = { kind: 'plan_review', ref: res.task.id };
-      $('drawer').classList.add('open');
-      document.body.classList.add('drawer-open');
-      refreshDrawer();
-    }
     await syncLiveState();
+    appendBalthasarMsg('', `BALTHASAR • 1 (${provider})`, `Created plan ${taskNumber(res.task)} (${count} subtasks)` + (res.auto ? ' and started it (Auto).' : ' — review it in the drawer, then Start work.'));
+    if (!res.auto) openPlanReview(res.task.id);
   } catch (err) {
     bTree.finishFail(String(err));
     appendBalthasarMsg('sys', 'FALLBACK', `plan_goal failed (${err}). Creating single open task directly…`);
@@ -4182,6 +4480,8 @@ window.MAGI_BRIDGE.onEvent('magi://log', (payload) => {
       stuck: false,
     });
     updateTreeActivityDom(id);
+    // Redraw as soon as a line that moves a stage arrives, not at the next snapshot.
+    if (STAGE_LINE.test(msg)) applyLiveState({ tasks: LIVE_TASKS });
   }
 });
 
@@ -4211,6 +4511,7 @@ window.MAGI_BRIDGE.onEvent('magi://verdict', (payload) => {
 });
 
 const LIVE_STAGES = ['OPEN', 'RUNNING', 'REVIEW / GATE', 'DONE'];
+const STAGE_LINE = /^(auto-dispatched|Denied by user|review: |tests \(|merged and cleaned up|merge conflict|not merged)|nothing to merge|claimed by .*worktree|reusing existing worktree/;
 const LIVE_LOGS = new Map();       // taskId -> [{ts, msg, lvl}]
 const LIVE_PROMPTS = new Map();    // taskId -> { prompt, options }
 const LIVE_ACTIVITY = new Map();   // taskId -> { text, startedAt, lvl, running }
@@ -4316,6 +4617,61 @@ function numberTasks(list, byParent, prefix) {
 }
 const taskNumber = task => '#' + (TASK_NUMBERS.get(task.id) || task.id);
 
+// Per-subtask pipeline. Every step is driven by a status, prompt or log line the app already receives.
+const SUB_STAGES = ['GATE', 'WORKTREE', 'AGENT RUN', 'REVIEW', 'TESTS', 'MERGE'];
+function subStages(task) {
+  const all = getTaskLogs(task.id).map(l => l.msg);
+  const run = all.map(m => /^auto-dispatched/.test(m)).lastIndexOf(true);
+  const logs = run < 0 ? all : all.slice(run); // a re-run must not inherit the last run's lines
+  const last = re => [...logs].reverse().find(m => re.test(m));
+  const prompt = (LIVE_PROMPTS.get(task.id) || {}).prompt || '';
+  const out = SUB_STAGES.map(() => ['wait', '']);
+  const set = (i, cls, label) => { out[i] = [cls, label]; };
+
+  if (/^Permission:/.test(prompt)) { set(0, 'input', 'INPUT?'); return out; }
+  if (last(/^Denied by user/)) { set(0, 'fail dead', 'DENIED'); return out; }
+  const claimed = last(/claimed by .*worktree|reusing existing worktree/);
+  if (task.status === 'open' && !last(/^auto-dispatched/) && !claimed) return out;
+  set(0, 'done', 'SYNC');
+
+  if (!claimed && task.status === 'open') { set(1, 'active', 'RUN'); return out; }
+  if (!claimed && task.status === 'blocked' && last(/^Task failed/)) { set(1, 'fail', 'FAIL'); return out; }
+  set(1, 'done', 'SYNC');
+
+  if (task.status === 'in_progress') { set(2, 'active', 'RUN'); return out; }
+  if (task.status === 'needs_input') { set(2, 'input', 'INPUT?'); return out; }
+  if (task.status === 'blocked') { set(2, 'fail', 'FAIL'); return out; }
+  if (task.status === 'cancelled') { set(2, 'fail dead', 'ABORT'); return out; }
+  set(2, 'done', 'SYNC');
+  if (!claimed) return out; // no history (app restarted): don't guess what happened after the run
+
+  if (!last(/^review: /)) { set(3, 'active', 'RUN'); return out; }
+  set(3, 'done', 'SYNC');
+
+  const tests = last(/^tests \(.*\) exit -?\d+/);
+  const merging = /merge .* into the current branch/.test(prompt);
+  const merged = last(/^merged and cleaned up/);
+  const conflict = last(/^merge conflict/);
+  const kept = last(/^not merged/);
+  const empty = last(/nothing to merge/);
+  const reachedMerge = merging || merged || conflict || kept;
+  if (tests) {
+    const code = Number(tests.match(/exit (-?\d+)/)[1]);
+    set(4, code === 0 ? 'done' : 'fail', code === 0 ? 'SYNC' : 'EXIT ' + code);
+  } else if (reachedMerge) {
+    set(4, 'wait', 'SKIP');
+  } else if (!empty) {
+    set(4, 'active', 'RUN');
+  }
+
+  if (merged) set(5, 'done', 'MERGED');
+  else if (conflict) set(5, 'fail', 'CONFLICT');
+  else if (merging) set(5, 'input', 'INPUT?');
+  else if (kept) set(5, 'wait', 'KEPT');
+  else if (empty) set(5, 'wait', 'NO DIFF');
+  return out;
+}
+
 function renderLiveTreeNode(task, byParent) {
   const children = byParent.get(task.id) || [];
   const el = document.createElement('div');
@@ -4353,15 +4709,18 @@ function renderLiveTreeNode(task, byParent) {
   const actLabel = act ? (act.lvl === 'err' ? 'ERROR' : act.lvl === 'warn' ? 'WAITING' : act.running ? 'ACTIVE' : 'IDLE') : (task.status === 'in_progress' ? 'ACTIVE' : task.status === 'needs_input' ? 'WAITING' : task.status === 'blocked' ? 'BLOCKED' : task.status === 'done' ? 'DONE' : 'IDLE');
   const actText = act ? act.text : (task.summary || (task.status === 'open' ? 'waiting to start…' : ''));
   const actElapsed = act ? fmtElapsed(Date.now() - act.startedAt) : (actRunning ? '00:00' : '');
+  // Goals that were split keep their four stages; anything an agent runs gets the full pipeline.
+  const steps = isRoot && children.length > 0
+    ? LIVE_STAGES.map((s, i) => [s, stageStates[i], labels[i]])
+    : subStages(task).map(([stCls, label], i) => [SUB_STAGES[i], stCls, label]);
   el.dataset.taskId = String(task.id);
   el.dataset.taskStatus = task.status;
   el.innerHTML =
     `<div class="tree-head"><b>${escapeHtml(owner)}</b><span>${taskNumber(task)} ${escapeHtml(task.title)}<em class="fold-badge"></em><br><small>${escapeHtml(task.status)} • ${escapeHtml(created)}</small></span><button type="button" class="tree-kill-btn" title="Kill task tree">✕</button></div>` +
     `<div class="kill-confirm-bar"><button type="button" class="btn-confirm-kill">[ CONFIRM KILL ]</button><button type="button" class="btn-cancel-kill">[ cancel ]</button></div>` +
-    `<div class="trunk">${LIVE_STAGES.map((s, i) => {
-      const stCls = stageStates[i];
-      const w = stCls.includes('done') || stCls.includes('fail') ? '100%' : stCls.includes('active') ? '55%' : '0%';
-      return `<div class="stage ${stCls}" data-i="${i}"><div class="bar"><i style="width:${w}"></i><span><em>${s}</em><em class="at"></em><em class="sync">${labels[i]}</em></span></div></div>`;
+    `<div class="trunk">${steps.map(([s, stCls, label], i) => {
+      const w = stCls.includes('done') ? '100%' : stCls.includes('active') ? '55%' : '0%';
+      return `<div class="stage ${stCls}" data-i="${i}"><div class="bar"><i style="width:${w}"></i><span><em>${s}</em><em class="at"></em><em class="sync">${label}</em></span></div></div>`;
     }).join('')}</div>` +
     `<div class="tree-activity${actCls}"><div class="tree-activity-top"><span class="tree-activity-dot"></span><span class="tree-act-state">${actLabel}</span><span class="tree-elapsed">${actElapsed}</span></div><div class="tree-activity-text" title="${escapeHtml(actText)}">${escapeHtml(actText)}</div></div>`;
   attachKillSwitch(el, async () => {
@@ -4533,6 +4892,7 @@ function applyLiveState(state) {
     if (bb) bb.textContent = `Branches (${LIVE_BRANCHES.length})`;
     if (drawerTarget && drawerTarget.kind === 'branches') refreshDrawer();
   }
+  if (typeof state.run_mode === 'string') renderRunMode(state.run_mode);
   if (state.coordinator_mode === 'local' || state.coordinator_mode === 'claude') {
     coordinatorMode = state.coordinator_mode;
     renderCoordinatorMode();
@@ -4575,6 +4935,7 @@ function applyLiveState(state) {
   for (const goal of roots) {
     if (goal.status === 'open' && !goal.owner_agent && (byParent.get(goal.id) || []).some(k => k.status !== 'open')) goal.status = 'in_progress';
   }
+  if (drawerTarget && drawerTarget.kind === 'plan_review') refreshDrawer();
   syncBalthasarLock();
   syncMagiFromLiveTasks();
   const canvas = $('canvas');

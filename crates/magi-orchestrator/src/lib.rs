@@ -523,6 +523,9 @@ impl Orchestrator {
             return Ok(());
         }
 
+        // Auto mode can finish two tasks at once; git allows one merge in a repo at a time.
+        static MERGING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let _one_at_a_time = MERGING.lock().await;
         let (ok, out) = self.wt.merge(branch).await?;
         if ok {
             self.wt.remove(agent, task.id, true).await?;
