@@ -245,6 +245,29 @@ Unless you reply [], first write one line starting 'REASONING:' saying how you s
 Give every object two more keys: 'why' (one short line on why it exists and why that agent) and 'kind' \
 ('build', 'test', 'docs' or 'scout').";
 
+const PLAN_ATTEMPTS: usize = 3;
+
+/// Whether the request plainly asks for work, so that an empty plan means the planner failed.
+pub fn asks_for_work(goal: &str) -> bool {
+    const VERBS: &[&str] = &["make", "build", "create", "add", "fix", "write", "implement", "refactor", "update", "change", "remove", "boot"];
+    let goal = goal.trim().to_lowercase();
+    !goal.ends_with('?') && goal.split(|c: char| !c.is_alphanumeric()).any(|word| VERBS.contains(&word))
+}
+
+/// The whole request as one Claude build, for when the planner produced nothing usable.
+pub fn whole_goal_plan(goal: &str) -> Vec<Subtask> {
+    let mut plan = vec![Subtask {
+        title: goal.trim().chars().take(60).collect(),
+        description: goal.trim().to_string(),
+        agent: "claude".to_string(),
+        strength: "medium".to_string(),
+        why: "The planner gave no usable plan, so the whole request goes to one agent.".to_string(),
+        kind: "build".to_string(),
+    }];
+    ensure_test_suite_subtask(goal, &mut plan);
+    plan
+}
+
 pub fn ensure_test_suite_subtask(goal: &str, subtasks: &mut Vec<Subtask>) {
     if subtasks.is_empty() {
         return;
@@ -313,6 +336,20 @@ fn add_hard_testing(goal: &str, subtasks: &mut Vec<Subtask>) {
     }
 }
 
+/// The task list wherever it sits in a reply: bare, wrapped in an object, or between other text.
+fn find_plan(text: &str) -> Option<Vec<Value>> {
+    let mut empty = None;
+    for (at, _) in text.match_indices('[') {
+        let mut values = serde_json::Deserializer::from_str(&text[at..]).into_iter::<Value>();
+        match values.next() {
+            Some(Ok(Value::Array(list))) if list.iter().any(Value::is_object) => return Some(list),
+            Some(Ok(Value::Array(list))) if list.is_empty() => empty = Some(list),
+            _ => {}
+        }
+    }
+    empty
+}
+
 pub fn extract_json_array(text: &str) -> Result<Vec<Subtask>, BackupPowerError> {
     let mut cleaned = strip_think_tags(text);
     let fence_re = RegexBuilder::new(r"```(?:json)?\s*(.*?)```")
@@ -326,28 +363,11 @@ pub fn extract_json_array(text: &str) -> Result<Vec<Subtask>, BackupPowerError> 
         }
     }
 
-    let parsed: Value = match serde_json::from_str(&cleaned) {
-        Ok(v) => v,
-        Err(_) => {
-            let arr_re = RegexBuilder::new(r"\[.*\]")
-                .dot_matches_new_line(true)
-                .build()
-                .expect("valid array regex");
-            let m = arr_re.find(&cleaned).ok_or_else(|| {
-                let preview: String = text.chars().take(200).collect();
-                BackupPowerError::ParseError(format!(
-                    "model did not return a JSON array: {preview}"
-                ))
-            })?;
-            serde_json::from_str(m.as_str()).map_err(|e| {
-                BackupPowerError::ParseError(format!("invalid JSON array from model: {e}"))
-            })?
-        }
-    };
-
-    let arr = parsed.as_array().ok_or_else(|| {
-        BackupPowerError::ParseError("expected JSON array from model".to_string())
+    let parsed = find_plan(&cleaned).ok_or_else(|| {
+        let preview: String = text.chars().take(200).collect();
+        BackupPowerError::ParseError(format!("model did not return a JSON array: {preview}"))
     })?;
+    let arr = &parsed;
 
     if arr.is_empty() {
         return Ok(Vec::new());
@@ -472,6 +492,19 @@ impl BackupPowerRouter {
         timeout: Duration,
         think: Option<bool>,
     ) -> Result<(String, String, bool), BackupPowerError> {
+        self.chat_shaped(messages, system, max_tokens, timeout, think, None).await
+    }
+
+    /// `shape` is a JSON schema Ollama holds the reply to. Other providers ignore it.
+    async fn chat_shaped(
+        &self,
+        messages: &[ChatMessage],
+        system: Option<&str>,
+        max_tokens: u32,
+        timeout: Duration,
+        think: Option<bool>,
+        shape: Option<&Value>,
+    ) -> Result<(String, String, bool), BackupPowerError> {
         let mut full_messages = Vec::with_capacity(messages.len() + 1);
         if let Some(sys) = system {
             full_messages.push(ChatMessage {
@@ -541,6 +574,9 @@ impl BackupPowerRouter {
                 body["stream"] = serde_json::json!(false);
                 body["options"] =
                     serde_json::json!({ "num_ctx": OLLAMA_NUM_CTX, "num_predict": max_tokens });
+                if let Some(shape) = shape {
+                    body["format"] = shape.clone();
+                }
             }
 
             // A traced run also records the local model's reasoning, so ask for it unless a caller said no.
@@ -665,7 +701,7 @@ impl BackupPowerRouter {
             Reply ONLY with a JSON array of objects having keys: 'title' (string), 'description' (string), \
             'agent' ('claude', 'antigravity', or 'local'), and 'strength' ('light', 'medium', or 'heavy'). /no_think";
         let system = format!("{PLANNER_CONTEXT_RULE} {system}");
-        let messages = [ChatMessage {
+        let mut messages = vec![ChatMessage {
             role: "user".to_string(),
             content: if context.is_empty() {
                 goal.to_string()
@@ -673,11 +709,59 @@ impl BackupPowerRouter {
                 format!("{context}\n\nCurrent request: {goal}")
             },
         }];
-        let (provider_name, text) = self
-            .chat(&messages, Some(&system), 2048, Duration::from_secs(300))
-            .await?;
-        let (reasoning, reply) = split_reasoning(&text);
-        let mut subtasks = extract_json_array(&reply)?;
+        let text_field = serde_json::json!({ "type": "string" });
+        let shape = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "reasoning": text_field,
+                "subtasks": { "type": "array", "items": {
+                    "type": "object",
+                    "properties": { "title": text_field, "description": text_field, "agent": text_field, "strength": text_field, "why": text_field, "kind": text_field },
+                    "required": ["title", "description", "agent", "strength"]
+                } }
+            },
+            "required": ["reasoning", "subtasks"]
+        });
+        let mut failure = String::new();
+        let mut planned = None;
+        for attempt in 1..=PLAN_ATTEMPTS {
+            if attempt > 1 {
+                // Tell it what was wrong, so the next try is not a blind repeat.
+                messages.push(ChatMessage {
+                    role: "user".to_string(),
+                    content: format!("Your last reply was unusable: {failure}. Reply again with a short, complete plan."),
+                });
+            }
+            // Thinking can use up the whole reply budget and leave no plan at all, so switch it off.
+            let (provider_name, text, truncated) = self
+                .chat_shaped(&messages, Some(&system), 2048, Duration::from_secs(300), Some(false), Some(&shape))
+                .await?;
+            // A cut-off reply may be the model's thoughts, which quote "[]" from the instructions.
+            if truncated {
+                failure = "the planner ran out of room before finishing its plan".to_string();
+                continue;
+            }
+            let (mut reasoning, reply) = split_reasoning(&text);
+            if let Some(said) = serde_json::from_str::<Value>(&reply).ok().and_then(|v| v["reasoning"].as_str().map(String::from)) {
+                reasoning = said;
+            }
+            match extract_json_array(&reply) {
+                Ok(subtasks) if subtasks.is_empty() && asks_for_work(goal) => {
+                    failure = "it had no subtasks, but the request asks for work".to_string();
+                }
+                Ok(subtasks) => {
+                    if attempt > 1 {
+                        reasoning = format!("Plan attempt {attempt} of {PLAN_ATTEMPTS} (earlier: {failure}). {reasoning}");
+                    }
+                    planned = Some((provider_name, reasoning, subtasks));
+                    break;
+                }
+                Err(e) => failure = e.to_string(),
+            }
+        }
+        let Some((provider_name, reasoning, mut subtasks)) = planned else {
+            return Err(BackupPowerError::ParseError(format!("no usable plan after {PLAN_ATTEMPTS} attempts: {failure}")));
+        };
         ensure_test_suite_subtask(goal, &mut subtasks);
         Ok((provider_name, reasoning, subtasks))
     }
@@ -1029,4 +1113,24 @@ mod tests {
         assert!(extract_json_array("[]").unwrap().is_empty());
         assert!(extract_json_array("<think>just saying hi</think>\n[]").unwrap().is_empty());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn build_requests_are_never_small_talk() {
+    assert!(asks_for_work("make a snake game and boot it up"));
+    assert!(!asks_for_work("hey what's up"));
+    assert!(!asks_for_work("how do I make a release?"));
+    assert_eq!(whole_goal_plan("make a snake game")[0].agent, "claude");
+}
+
+#[cfg(test)]
+#[test]
+fn plans_are_found_among_other_text() {
+    let wrapped = r#"{"reasoning":"small","subtasks":[{"title":"Build"}]}"#;
+    assert_eq!(extract_json_array(wrapped).unwrap().len(), 1);
+    let chatty = r#"Reply [] for chat. Here: [{"title":"Build"}] (see [1])"#;
+    assert_eq!(extract_json_array(chatty).unwrap()[0].title, "Build");
+    assert!(extract_json_array("[]").unwrap().is_empty());
+    assert!(extract_json_array("no plan").is_err());
 }

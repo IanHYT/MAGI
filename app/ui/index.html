@@ -4829,7 +4829,7 @@ function stepsHtml(taskId) {
     const [cls, mark] = /done|complete/i.test(status) ? ['done', '✓'] : /run|progress|active/i.test(status) ? ['now', '▶'] : ['todo', '○'];
     return `<div class="step ${cls}">${mark} ${escapeHtml(String(s.title || ''))}</div>`;
   });
-  const actions = lines.filter(l => !AGENT_PLAN.test(l.msg));
+  const actions = getTaskLogs(taskId).filter(l => (AGENT_LINE.test(l.msg) && !AGENT_PLAN.test(l.msg)) || /^fix attempt /.test(l.msg));
   if (actions.length > 8) rows.push(`<div class="step todo">+ ${actions.length - 8} earlier, click the trunk to read them</div>`);
   actions.slice(-8).forEach(l => {
     const text = l.msg.replace(AGENT_LINE, '');

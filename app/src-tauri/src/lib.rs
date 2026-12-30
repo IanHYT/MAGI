@@ -2646,13 +2646,24 @@ async fn route(
             }
         }
     }
-    Ok(match claude_plan {
-        Some(p) => p,
+    let planned = match claude_plan {
+        Some(p) => Ok(p),
         None => {
             let router = BackupPowerRouter::new(Some(resolve_providers(repo, store)));
-            router.decompose(goal, context).await.map_err(|e| e.to_string())?
+            router.decompose(goal, context).await.map_err(|e| e.to_string())
         }
-    })
+    };
+    // A request to build something must never end as small talk.
+    let why_not = match &planned {
+        Ok((_, _, specs)) if specs.is_empty() => "returned an empty plan".to_string(),
+        Err(e) => format!("failed ({e})"),
+        Ok(_) => return planned,
+    };
+    if !magi_runners::asks_for_work(goal) {
+        return planned;
+    }
+    let reasoning = format!("The planner {why_not}, so the whole request goes to Claude as one build.");
+    Ok(("MAGI fallback".to_string(), reasoning, magi_runners::whole_goal_plan(goal)))
 }
 
 #[tauri::command]

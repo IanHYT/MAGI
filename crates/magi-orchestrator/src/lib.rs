@@ -20,7 +20,7 @@ use tokio::process::Command;
 mod gate;
 
 /// Chances an agent gets to fix what the merge gate found.
-const GATE_FIXES: usize = 2;
+const GATE_FIXES: usize = 3;
 pub const MAX_ROUNDS: usize = 5;
 
 pub type SayFn = Arc<dyn Fn(&str, &str) + Send + Sync>;
@@ -481,6 +481,7 @@ impl Orchestrator {
                     (self.say)("err", &format!("not merged. Branch {branch} kept."));
                     return Ok(task);
                 }
+                (self.say)("warn", &format!("fix attempt {} of {GATE_FIXES}: checks failed, sent back to the agent", attempt + 1));
                 let fix = format!("The merge was refused. Fix every problem below without weakening or skipping any test, then commit.\n\n{report}");
                 let res = runner.run(&fix, &wt.path, &cfg, Arc::clone(&on_event), session.as_deref(), self.timeout).await?;
                 session = res.session_id.clone().or(session);

@@ -7,7 +7,7 @@ pub mod trace;
 
 pub use antigravity::{gemini_model_for_strength, AntigravityRunner};
 pub use backup_power::{
-    default_providers, ensure_test_suite_subtask, extract_json_array, is_scout, split_reasoning, PLANNER_CONTEXT_RULE, load_providers,
+    asks_for_work, whole_goal_plan, default_providers, ensure_test_suite_subtask, extract_json_array, is_scout, split_reasoning, PLANNER_CONTEXT_RULE, load_providers,
     BackupPowerError, BackupPowerRouter, ChatMessage, Provider, Subtask,
 };
 pub use base::{
