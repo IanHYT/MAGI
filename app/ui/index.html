@@ -3396,6 +3396,8 @@ async function sendToBalthasar() {
   const input = $('b-chat-in');
   const text = input.value.trim();
   if (!text) return;
+  // These two make a delegation plan instead of chatting.
+  if (/^\/(zerg|scout)(\s|$)/i.test(text)) return planWithBalthasar();
   input.value = '';
   currentGoalLabel = text.split('\n')[0].slice(0, 40);
   BALTHASAR_HISTORY.push({ role: 'user', content: text });
