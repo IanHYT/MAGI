@@ -54,6 +54,19 @@ CREATE TABLE IF NOT EXISTS messages (
   read_at TEXT,
   created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
 );
+-- A goal nobody owns finishes when its last subtask does. It stays claimable until then.
+CREATE TRIGGER IF NOT EXISTS roll_up_parent AFTER UPDATE OF status ON tasks
+WHEN NEW.status IN ('done','cancelled') AND NEW.parent_id IS NOT NULL
+BEGIN
+  UPDATE tasks SET
+    status = CASE WHEN EXISTS (SELECT 1 FROM tasks WHERE parent_id = NEW.parent_id AND status = 'done')
+             THEN 'done' ELSE 'cancelled' END,
+    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+  WHERE id = NEW.parent_id AND owner_agent IS NULL AND status = 'open'
+    AND NOT EXISTS (SELECT 1 FROM tasks WHERE parent_id = NEW.parent_id AND status NOT IN ('done','cancelled'));
+END;
+-- Settle goals saved before the trigger existed.
+UPDATE tasks SET status = status WHERE parent_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_messages_inbox ON messages(to_agent, read_at);
 CREATE TABLE IF NOT EXISTS meta (
   key TEXT PRIMARY KEY,
@@ -1212,6 +1225,23 @@ mod tests {
 
         let err = store.set_power_mode("turbo").unwrap_err();
         assert!(matches!(err, CoreError::InvalidArgument(_)));
+    }
+
+    #[test]
+    fn unowned_goal_follows_its_subtasks() {
+        let (_dir, store) = test_store(Limits::default());
+        let new = |title: &str, parent| store.create_task(title, "", parent).unwrap()["task"]["id"].as_i64().unwrap();
+        let goal = new("goal", None);
+        let (a, b) = (new("a", Some(goal)), new("b", Some(goal)));
+        let status = || store.list_tasks(None, None).unwrap().into_iter().find(|t| t.id == goal).unwrap().status;
+
+        store.claim_task(a, "claude").unwrap();
+        assert_eq!(status(), "open");
+        store.mark_done(a, "claude", "b", "x").unwrap();
+        assert_eq!(status(), "open", "one subtask still unfinished");
+        store.claim_task(b, "antigravity").unwrap();
+        store.mark_done(b, "antigravity", "b", "x").unwrap();
+        assert_eq!(status(), "done");
     }
 
     #[test]

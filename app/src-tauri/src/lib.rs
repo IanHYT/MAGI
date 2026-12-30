@@ -1559,13 +1559,13 @@ async fn graph_lookup(
         return Err("This repo has no CodeGraph index yet. Press Index Graph on the Harness tab.".into());
     }
     let sub = match mode.as_str() {
-        "search" => "query",
+        "search" | "all" => "query",
         "callers" => "callers",
         "callees" => "callees",
         other => return Err(format!("unknown graph lookup: {other}")),
     };
     let mut cmd = tokio::process::Command::new(if cfg!(windows) { "codegraph.cmd" } else { "codegraph" });
-    cmd.args([sub, "--json", "-l", "14"]);
+    cmd.args([sub, "--json", "-l", if mode == "all" { "500" } else { "14" }]);
     if let Some(file) = file.filter(|f| !f.is_empty() && sub != "query") {
         cmd.arg("-f").arg(file);
     }

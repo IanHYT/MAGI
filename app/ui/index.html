@@ -3711,6 +3711,7 @@ $('btn-graph').addEventListener('click', async () => {
     const res = await window.MAGI_BRIDGE.invoke('index_codegraph');
     termLog('GRAPH', (res && res.action ? res.action : 'index').toUpperCase(), 'codegraph complete', 'ok');
     await syncLiveState();
+    await cgRefresh();
   } catch (err) {
     termLog('GRAPH', 'ERR', String(err), 'err');
     btn.textContent = prev;
@@ -4158,6 +4159,7 @@ async function launchTask(withFail) {
 window.MAGI_BRIDGE.onEvent('magi://log', (payload) => {
   if (!payload) return;
   termLog(payload.agent || 'SYSTEM', payload.title || '', payload.msg || '', payload.lvl || '');
+  if (payload.agent === 'GRAPH' && payload.lvl === 'ok') cgRefresh();
   let tid = payload.task_id;
   if (tid == null && typeof payload.title === 'string') {
     const m = payload.title.match(/#(\d+)/);
@@ -4569,6 +4571,10 @@ function applyLiveState(state) {
   }
   TASK_NUMBERS.clear();
   numberTasks(roots, byParent, '');
+  // A goal stays claimable in the store; on screen it is running once any subtask has started.
+  for (const goal of roots) {
+    if (goal.status === 'open' && !goal.owner_agent && (byParent.get(goal.id) || []).some(k => k.status !== 'open')) goal.status = 'in_progress';
+  }
   syncBalthasarLock();
   syncMagiFromLiveTasks();
   const canvas = $('canvas');
@@ -4966,7 +4972,52 @@ function cgHex(svg, x, y, node, cls) {
 }
 
 let cgSeq = 0;
+// What the index held at the last look, so each subtask's merge shows up as "new".
+let cgKnown = null;
+let cgRepo = '';
+let cgCurrent = null;
+
+function cgResult(n, isNew) {
+  const b = document.createElement('button');
+  b.textContent = `${isNew ? 'NEW ▸ ' : ''}${n.qualifiedName || n.name} (${n.kind})`;
+  const where = document.createElement('small');
+  where.textContent = `${n.filePath}:${n.startLine}`;
+  b.appendChild(where);
+  b.addEventListener('click', () => cgFocus(n));
+  return b;
+}
+
+async function cgRefresh() {
+  if (!window.MAGI_BRIDGE.isTauri) return;
+  const repo = $('repo-input').value;
+  if (repo !== cgRepo) { cgRepo = repo; cgKnown = null; cgCurrent = null; }
+  let found;
+  try {
+    found = await window.MAGI_BRIDGE.invoke('graph_lookup', { mode: 'all', symbol: '', file: null });
+  } catch (err) {
+    if (String(err).includes('no CodeGraph index')) cgKnown = new Set();
+    $('cg-status').textContent = String(err);
+    return;
+  }
+  const nodes = (found || []).map(r => r.node).filter(n => n && n.kind !== 'file' && n.kind !== 'import');
+  const key = n => `${n.filePath}|${n.kind}|${n.qualifiedName || n.name}`;
+  const added = cgKnown ? nodes.filter(n => !cgKnown.has(key(n))) : [];
+  const first = !cgKnown;
+  cgKnown = new Set(nodes.map(key));
+  if (!first && !added.length) return;
+  if (!$('cg-in').value.trim()) {
+    const fresh = new Set(added.map(key));
+    $('cg-results').replaceChildren(...[...added, ...nodes.filter(n => !fresh.has(key(n)))].slice(0, 60).map(n => cgResult(n, fresh.has(key(n)))));
+  }
+  const at = new Date().toLocaleTimeString();
+  $('cg-status').textContent = nodes.length
+    ? `${at}: ${added.length ? `+${added.length} new, ` : ''}${nodes.length} symbol(s) indexed.`
+    : `${at}: the index has no symbols yet. CodeGraph reads source files, not scripts inside HTML.`;
+  if (cgCurrent && added.length) cgFocus(cgCurrent);
+}
+
 async function cgFocus(node) {
+  cgCurrent = node;
   const seq = ++cgSeq;
   const status = $('cg-status');
   status.textContent = `Loading ${node.name}…`;
@@ -5012,22 +5063,14 @@ async function cgSearch() {
   try {
     const found = await window.MAGI_BRIDGE.invoke('graph_lookup', { mode: 'search', symbol: q, file: null });
     const nodes = (found || []).map(r => r.node).filter(Boolean);
-    for (const n of nodes) {
-      const b = document.createElement('button');
-      b.textContent = `${n.qualifiedName || n.name} (${n.kind})`;
-      const where = document.createElement('small');
-      where.textContent = `${n.filePath}:${n.startLine}`;
-      b.appendChild(where);
-      b.addEventListener('click', () => cgFocus(n));
-      list.appendChild(b);
-    }
+    for (const n of nodes) list.appendChild(cgResult(n, false));
     $('cg-status').textContent = nodes.length ? 'Pick a result.' : 'No symbol matches.';
   } catch (err) {
     $('cg-status').textContent = String(err);
   }
 }
 
-$('tab-graph').addEventListener('click', () => setActiveView('graph'));
+$('tab-graph').addEventListener('click', () => { setActiveView('graph'); cgRefresh(); });
 $('cg-in').addEventListener('keydown', e => { if (e.key === 'Enter') cgSearch(); });
 
 setTheme(currentTheme);
@@ -5071,7 +5114,7 @@ function runBootSequence(tasks) {
 if (window.MAGI_BRIDGE.isTauri) {
   window.MAGI_BRIDGE.onEvent('magi://state', (payload) => applyLiveState(payload));
   renderMagi();
-  const p1 = Promise.resolve(syncLiveState()).finally(() => markBootCore('bc-balthasar', 'LIVE STATE & REPO SYNCED', 34));
+  const p1 = Promise.resolve(syncLiveState()).then(cgRefresh).finally(() => markBootCore('bc-balthasar', 'LIVE STATE & REPO SYNCED', 34));
   const p2 = Promise.resolve(loadModelSelector()).finally(() => markBootCore('bc-melchior', 'MODEL REGISTRY READY', 67));
   const p3 = Promise.resolve(pollDiagnostics()).finally(() => markBootCore('bc-casper', 'TELEMETRY & QUOTAS ONLINE', 95));
   runBootSequence([p1, p2, p3]);
