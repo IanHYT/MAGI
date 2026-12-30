@@ -208,7 +208,7 @@ pub fn split_reasoning(text: &str) -> (String, String) {
 fn needs_human(question: &str, options: &[String]) -> bool {
     const RISKY: &[&str] = &[
         "delet", "remov", "drop", "overwrit", "wipe", "reset", "migrat", "data", "password", "secret", "token",
-        "key", "auth", "secur", "pay", "money", "cost", "purchas", "deploy", "publish", "push", "production", "install",
+        "key", "auth", "approv", "allow", "permi", "secur", "pay", "money", "cost", "purchas", "deploy", "publish", "push", "production", "install",
     ];
     let text = format!("{question} {}", options.join(" ")).to_lowercase();
     let risky = text

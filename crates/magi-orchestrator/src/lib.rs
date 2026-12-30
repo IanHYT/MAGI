@@ -4,7 +4,6 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::process::Output;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -18,6 +17,10 @@ use magi_runners::{
 use serde_json::Value;
 use tokio::process::Command;
 
+mod gate;
+
+/// Chances an agent gets to fix what the merge gate found.
+const GATE_FIXES: usize = 2;
 pub const MAX_ROUNDS: usize = 5;
 
 pub type SayFn = Arc<dyn Fn(&str, &str) + Send + Sync>;
@@ -353,6 +356,27 @@ impl Orchestrator {
             .store
             .get_task(task_id)?
             .ok_or_else(|| OrchestratorError::Message(format!("task #{task_id} not found")))?;
+        if task.status == "done" && task.branch_name.as_deref().is_some_and(|b| !b.is_empty()) && self.setting_on("strict_gate")? {
+            for attempt in 0..=GATE_FIXES {
+                let branch = task.branch_name.as_deref().unwrap_or("");
+                let _ = self.wt.commit_if_dirty(&wt, &format!("chore(magi): auto-commit task #{task_id} ({agent})")).await;
+                let (_, patch) = self.wt.diff(branch, "HEAD").await?;
+                let problems = gate::check(&wt.path, &self.repo, &patch, self.test_cmd.as_deref()).await;
+                if problems.is_empty() {
+                    break;
+                }
+                let report = problems.join("\n\n");
+                (self.say)("err", &format!("task #{task_id} failed the merge checks:\n{report}"));
+                if attempt == GATE_FIXES {
+                    let task = self.store.fail_checks(task_id, &report)?;
+                    (self.say)("err", &format!("not merged. Branch {branch} kept."));
+                    return Ok(task);
+                }
+                let fix = format!("The merge was refused. Fix every problem below without weakening or skipping any test, then commit.\n\n{report}");
+                let res = runner.run(&fix, &wt.path, &cfg, Arc::clone(&on_event), session.as_deref(), self.timeout).await?;
+                session = res.session_id.clone().or(session);
+            }
+        }
         if task.status == "done" && task.branch_name.as_deref().is_some_and(|b| !b.is_empty()) {
             self.review_and_merge(&task, agent).await?;
         } else {
@@ -493,30 +517,6 @@ impl Orchestrator {
             return Ok(());
         }
 
-        if let Some(ref test_cmd) = self.test_cmd {
-            let (dirname, _) = WorktreeManager::name(agent, task.id);
-            let wt_dir = self.wt.root.join(dirname);
-            let output = run_shell(test_cmd, &wt_dir).await?;
-            let code = output.status.code().unwrap_or(-1);
-            let mut combined = String::from_utf8_lossy(&output.stdout).into_owned();
-            let err = String::from_utf8_lossy(&output.stderr);
-            if !err.is_empty() {
-                if !combined.is_empty() && !combined.ends_with('\n') {
-                    combined.push('\n');
-                }
-                combined.push_str(&err);
-            }
-            let level = if output.status.success() {
-                "info"
-            } else {
-                "err"
-            };
-            (self.say)(
-                level,
-                &format!("tests ({test_cmd}) exit {code}\n{}", tail_chars(&combined, 800)),
-            );
-        }
-
         let answer = (self.ask)(format!("merge {branch} into the current branch? [y/N] > ")).await;
         if answer.trim().to_lowercase() != "y" {
             (self.say)("warn", &format!("not merged. Branch {branch} kept."));
@@ -579,6 +579,7 @@ fn build_task_prompt(
          - Work ONLY inside the current directory (your private git worktree on branch {branch}). Never touch other paths.\n\
          - Use the `harness` MCP tools. Always pass task_id={task_id} and agent_id=\"{agent}\".\n\
          - Call post_update(stage=...) when you start each stage (plan, code, test). You have at most {max_turns} updates.\n\
+         - The merge is refused if changed code has syntax errors, breaks the tests or lint, or adds debugger, .only or .skip. Run the tests before finishing.\n\
          - If you need approval or a decision from the human, call request_input and STOP.\n\
          - If something fails and you cannot fix it, call block_task and STOP.\n\
          - When finished: `git add -A && git commit -m \"<message>\"`, then call mark_done with branch_name=\"{branch}\" and a short summary.\n\
@@ -641,25 +642,6 @@ fn tail_chars(s: &str, max_chars: usize) -> String {
         s.to_string()
     } else {
         chars[chars.len() - max_chars..].iter().collect()
-    }
-}
-
-async fn run_shell(cmd: &str, cwd: &Path) -> Result<Output, std::io::Error> {
-    #[cfg(windows)]
-    {
-        Command::new("cmd")
-            .args(["/C", cmd])
-            .current_dir(cwd)
-            .output()
-            .await
-    }
-    #[cfg(not(windows))]
-    {
-        Command::new("sh")
-            .args(["-c", cmd])
-            .current_dir(cwd)
-            .output()
-            .await
     }
 }
 

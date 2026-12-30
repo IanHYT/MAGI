@@ -552,6 +552,17 @@ impl Store {
         })
     }
 
+    /// Takes back "done" from work the merge gate refused, so it shows as stuck with the reason.
+    pub fn fail_checks(&self, task_id: i64, report: &str) -> Result<Task, CoreError> {
+        self.tx(|conn| {
+            conn.execute(
+                &format!("UPDATE tasks SET status='blocked', pending_question=?1, updated_at={NOW_SQL} WHERE id=?2"),
+                params![report, task_id],
+            )?;
+            fetch_task(conn, task_id)?.ok_or(CoreError::Sqlite(rusqlite::Error::QueryReturnedNoRows))
+        })
+    }
+
     /// User-only. Resolves a needs_input/blocked task and notifies the owner. Not exposed over MCP.
     pub fn decide(
         &self,
