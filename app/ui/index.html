@@ -5265,6 +5265,16 @@ if (window.MAGI_BRIDGE.isTauri) {
   }
   sel.innerHTML = models.map(m => `<option value="${escapeHtml(m)}">${escapeHtml(m)}</option>`).join('');
   sel.value = selected;
+  // Ollama may start after MAGI does, so ask again each time the picker is opened.
+  sel.onfocus = async () => {
+    if (!window.MAGI_BRIDGE.isTauri) return;
+    try {
+      const res = await window.MAGI_BRIDGE.invoke('list_ollama_models');
+      const current = sel.value;
+      sel.innerHTML = res.models.map(m => `<option value="${escapeHtml(m)}">${escapeHtml(m)}</option>`).join('');
+      sel.value = current;
+    } catch (_) {}
+  };
   sel.onchange = async () => {
     const model = sel.value;
     setTheme(currentTheme);
