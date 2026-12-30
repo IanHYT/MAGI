@@ -188,6 +188,35 @@ pub fn is_scout(title: &str) -> bool {
 
 /// Appended to every planner prompt, local or Claude.
 /// Splits a leading `REASONING:` line off a planner reply, so brackets in it cannot break the JSON.
+const LOOP_REPEATS: usize = 4;
+
+/// Small models can get stuck saying the same lines until the reply budget is gone. A block of up to
+/// eight lines said four times in a row is kept once.
+pub fn cut_loop(text: &str) -> Option<String> {
+    let lines: Vec<(usize, &str)> = text
+        .split_inclusive('\n')
+        .scan(0, |at, raw| {
+            let start = *at;
+            *at += raw.len();
+            Some((start, raw.trim()))
+        })
+        .filter(|(_, line)| !line.is_empty())
+        .collect();
+    for first in 0..lines.len() {
+        for size in 1..=8 {
+            let Some(run) = lines.get(first..first + size * LOOP_REPEATS) else { break };
+            // Short runs such as closing brackets repeat in ordinary code.
+            let weight: usize = run[..size].iter().map(|l| l.1.len()).sum();
+            if weight < 20 || !(size..run.len()).all(|i| run[i].1 == run[i - size].1) {
+                continue;
+            }
+            let end = run[size].0;
+            return Some(format!("{}\n\n[cut off: the model started repeating itself]", text[..end].trim_end()));
+        }
+    }
+    None
+}
+
 pub fn split_reasoning(text: &str) -> (String, String) {
     let text = strip_think_tags(text);
     let mut reasoning = String::new();
@@ -492,7 +521,19 @@ impl BackupPowerRouter {
         timeout: Duration,
         think: Option<bool>,
     ) -> Result<(String, String, bool), BackupPowerError> {
-        self.chat_shaped(messages, system, max_tokens, timeout, think, None).await
+        let (mut provider, mut text, mut truncated) =
+            self.chat_shaped(messages, system, max_tokens, timeout, think, None).await?;
+        // Nothing but thinking, or a loop: ask once more with thinking off.
+        if think.is_none() && (text.is_empty() || cut_loop(&text).is_some()) {
+            (provider, text, truncated) =
+                self.chat_shaped(messages, system, max_tokens, timeout, Some(false), None).await?;
+        }
+        if let Some(cut) = cut_loop(&text) {
+            text = cut;
+        } else if think.is_none() && text.is_empty() {
+            text = "The model ran out of room before it answered. Try a shorter question or a bigger model.".to_string();
+        }
+        Ok((provider, text, truncated))
     }
 
     /// `shape` is a JSON schema Ollama holds the reply to. Other providers ignore it.
@@ -573,7 +614,7 @@ impl BackupPowerRouter {
             if native.is_some() {
                 body["stream"] = serde_json::json!(false);
                 body["options"] =
-                    serde_json::json!({ "num_ctx": OLLAMA_NUM_CTX, "num_predict": max_tokens });
+                    serde_json::json!({ "num_ctx": OLLAMA_NUM_CTX, "num_predict": max_tokens, "repeat_penalty": 1.15 });
                 if let Some(shape) = shape {
                     body["format"] = shape.clone();
                 }
@@ -660,19 +701,7 @@ impl BackupPowerRouter {
                             .trim()
                             .to_string();
                         let stripped = strip_think_tags(&raw);
-                        let mut text = if stripped.is_empty() { raw } else { stripped };
-                        if text.is_empty() {
-                            text = msg_obj
-                                .and_then(|m| {
-                                    ["reasoning", "reasoning_content", "thinking"]
-                                        .iter()
-                                        .find_map(|k| m.get(*k))
-                                })
-                                .and_then(|c| c.as_str())
-                                .unwrap_or("")
-                                .trim()
-                                .to_string();
-                        }
+                        let text = if stripped.is_empty() { raw } else { stripped };
                         let truncated = payload
                             .get("done_reason")
                             .or_else(|| payload.pointer("/choices/0/finish_reason"))
@@ -1023,6 +1052,15 @@ mod tests {
                 kind: String::new(),
             }
         );
+    }
+
+    #[test]
+    fn cuts_a_repeating_reply_but_not_ordinary_code() {
+        let stuck = format!("Sure.\n{}", "I will not mention it.\nI will not mention it.\n\nI will just answer.\n".repeat(20));
+        let cut = cut_loop(&stuck).expect("loop");
+        assert!(cut.len() < 200 && cut.starts_with("Sure.") && cut.contains("repeating itself"), "{cut}");
+        assert_eq!(cut_loop("fn a() {\n    }\n}\n}\n}\n}\n"), None);
+        assert_eq!(cut_loop("- add the first item to the list\n- add the second item to the list\n"), None);
     }
 
     #[test]
