@@ -588,7 +588,16 @@ impl Orchestrator {
 
     /// Only ever asks the model on this machine, with the one picked in the app.
     async fn local_choice(&self, question: &str, options: &[String]) -> Option<(usize, String)> {
-        self.local_router().choose(question, options).await
+        let mut rules: String = magi_core::rules::load(&self.repo)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|r| r.approved)
+            .map(|r| format!("- {}\n", r.text))
+            .collect();
+        if !rules.is_empty() {
+            rules.insert_str(0, "Project rules the choice must respect:\n");
+        }
+        self.local_router().choose(question, options, &rules).await
     }
 
     fn local_router(&self) -> BackupPowerRouter {

@@ -1968,6 +1968,9 @@ async fn run_codegraph_explore(repo: &Path, query: &str) -> Option<String> {
     Some(clipped)
 }
 
+/// What the local model is told MAGI can do. Add a line there when you add a feature.
+const FEATURES: &str = include_str!("../magi-features.md");
+
 async fn build_balthasar_system_prompt(
     repo: &Path,
     store: &Store,
@@ -1981,10 +1984,10 @@ async fn build_balthasar_system_prompt(
     } else {
         tasks
             .iter()
-            .take(15)
+            .skip(tasks.len().saturating_sub(15)) // the newest, which are the ones asked about
             .map(|t| {
                 let owner = t.owner_agent.as_deref().unwrap_or("unassigned");
-                let summary = t.summary.as_deref().unwrap_or("");
+                let summary: String = t.summary.as_deref().unwrap_or("").chars().take(160).collect();
                 if summary.is_empty() {
                     format!("#{} [{}] ({}) {}", numbers[&t.id], t.status, owner, t.title)
                 } else {
@@ -2022,6 +2025,7 @@ async fn build_balthasar_system_prompt(
         If a codebase or question is too large or complex for you to analyze alone, honestly say so and suggest clicking 'Plan & Delegate' so you can dispatch Claude/Antigravity to scout & summarize the relevant modules first. \
         If the user asks about a file whose contents are not attached below, tell them the exact path from the file list to ask for. \
         You cannot edit files or start subagents directly from plain chat; tell the user to click a task tree to approve/run it or use 'Plan & Delegate' for changes.\n\
+        {FEATURES}\n\
         Live state — Active repo: {} | Power mode: {} | Current tasks: {}{}{}{}",
         repo.to_string_lossy(),
         power_mode,
@@ -2202,7 +2206,7 @@ async fn quick_chat_model(
         }
         let router = BackupPowerRouter::new(Some(resolve_providers(&repo, &store)));
         let (_p, reply, _t) = router
-            .chat_with_options(&messages, None, 4096, Duration::from_secs(300), Some(false))
+            .chat_with_options(&messages, Some(FEATURES), 4096, Duration::from_secs(300), Some(false))
             .await
             .map_err(|e| e.to_string())?;
         return Ok(json!({
@@ -2274,7 +2278,7 @@ async fn quick_chat_model(
     }
     let router = BackupPowerRouter::new(Some(providers));
     let (provider, reply, _t) = router
-        .chat_with_options(&messages, None, 4096, Duration::from_secs(300), None)
+        .chat_with_options(&messages, Some(FEATURES), 4096, Duration::from_secs(300), None)
         .await
         .map_err(|e| e.to_string())?;
     Ok(json!({
@@ -2556,8 +2560,15 @@ fn planner_context(repo: &Path, store: &Store) -> String {
         .map(|t| format!("- {}", t.title.chars().take(200).collect::<String>()))
         .collect();
     let recent = &goals[goals.len().saturating_sub(5)..];
+    let rules: String = magi_core::rules::load(repo)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|r| r.approved)
+        .map(|r| format!("\n- {}", r.text))
+        .collect();
+    let rules = if rules.is_empty() { rules } else { format!("\n\nProject rules every change must follow:{rules}") };
     format!(
-        "Project files:\n{}\n\nEarlier requests in this project, oldest first:\n{}",
+        "Project files:\n{}\n\nEarlier requests in this project, oldest first:\n{}{rules}",
         files.join("\n"),
         if recent.is_empty() { "(none)".to_string() } else { recent.join("\n") }
     )

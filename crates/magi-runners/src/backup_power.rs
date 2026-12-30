@@ -768,7 +768,7 @@ impl BackupPowerRouter {
 
     /// Lets the local model settle an agent's taste question. `None` means the human should answer.
     /// Returns the chosen option's index and a one-line reason.
-    pub async fn choose(&self, question: &str, options: &[String]) -> Option<(usize, String)> {
+    pub async fn choose(&self, question: &str, options: &[String], rules: &str) -> Option<(usize, String)> {
         if needs_human(question, options) {
             return None;
         }
@@ -780,7 +780,8 @@ impl BackupPowerRouter {
         let list: Vec<String> = options.iter().enumerate().map(|(i, o)| format!("{}. {o}", i + 1)).collect();
         let messages = [ChatMessage {
             role: "user".to_string(),
-            content: format!("Question: {question}\nOptions:\n{}", list.join("\n")),
+            // Kept apart from the question, so a rule's wording cannot make it look risky.
+            content: format!("{rules}Question: {question}\nOptions:\n{}", list.join("\n")),
         }];
         let (_, text, _) = self
             .chat_with_options(&messages, Some(system), 300, Duration::from_secs(600), Some(false))
