@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use magi_core::db::{Store, Task};
@@ -12,7 +12,7 @@ use magi_core::CoreError;
 use magi_git::{strip_win_verbatim, GitError, WorktreeManager};
 use magi_runners::{
     hit_limit, load_providers, mcp_servers_json, BackupPowerError, BackupPowerRouter, OnEvent,
-    Runner, RunnerError,
+    RunResult, Runner, RunnerError,
 };
 use serde_json::Value;
 use tokio::process::Command;
@@ -44,6 +44,16 @@ pub enum OrchestratorError {
     Locked(String),
     #[error("{0}")]
     Message(String),
+}
+
+/// A correction for a running task, left in the store for its orchestrator to pick up.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct Nudge {
+    pub note: String,
+}
+
+pub fn nudge_key(task_id: i64) -> String {
+    format!("nudge:{task_id}")
 }
 
 pub struct Orchestrator {
@@ -116,6 +126,64 @@ impl Orchestrator {
             (self.say)("warn", &format!("removed stale worktree dir {}", p.display()));
         }
         Ok(())
+    }
+
+    /// Runs the agent, and if someone asks for a correction meanwhile, stops it and starts it
+    /// again with the note. The files it changed stay in its worktree.
+    #[allow(clippy::too_many_arguments)]
+    async fn run_agent(
+        &self,
+        runner: &dyn Runner,
+        task_id: i64,
+        brief: &str,
+        mut prompt: String,
+        cwd: &Path,
+        cfg: &Path,
+        on_event: &OnEvent,
+        session: &mut Option<String>,
+    ) -> Result<RunResult, OrchestratorError> {
+        loop {
+            // The id arrives with the first event; a stopped run never returns it.
+            let seen = Arc::new(Mutex::new(None::<String>));
+            let spy: OnEvent = {
+                let (seen, on_event) = (Arc::clone(&seen), Arc::clone(on_event));
+                Arc::new(move |ev: &Value| {
+                    if let (Some(id), Ok(mut seen)) = (ev["session_id"].as_str(), seen.lock()) {
+                        *seen = Some(id.to_string());
+                    }
+                    on_event(ev);
+                })
+            };
+            let nudge = tokio::select! {
+                res = runner.run(&prompt, cwd, cfg, spy, session.as_deref(), self.timeout) => {
+                    let res = res?;
+                    *session = res.session_id.clone().or(session.take());
+                    return Ok(res);
+                }
+                nudge = self.wait_nudge(task_id) => nudge?,
+            };
+            let started = seen.lock().ok().and_then(|mut s| s.take());
+            *session = if runner.resumes() { started.or(session.take()) } else { None };
+            let note = format!(
+                "MAGI stopped your run to correct you: {}\nYour earlier file changes are still here. Do not repeat what was failing.",
+                nudge.note
+            );
+            prompt = if session.is_some() { note } else { format!("{brief}\n{note}\n") };
+            (self.say)("warn", &format!("task #{task_id} stopped and restarted with a correction: {}", nudge.note));
+        }
+    }
+
+    async fn wait_nudge(&self, task_id: i64) -> Result<Nudge, OrchestratorError> {
+        loop {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let running = self.store.get_task(task_id)?.is_some_and(|t| t.status == "in_progress");
+            if !running {
+                continue;
+            }
+            if let Some(raw) = self.store.take_meta(&nudge_key(task_id))? {
+                return Ok(serde_json::from_str(&raw)?);
+            }
+        }
     }
 
     pub async fn run_task(&self, task_id: i64, agent: &str) -> Result<Task, OrchestratorError> {
@@ -280,20 +348,15 @@ impl Orchestrator {
 
         let mut session: Option<String> = None;
         let mut finished_loop = false;
+        // A correction aimed at an earlier run must not interrupt this one.
+        self.store.take_meta(&nudge_key(task_id))?;
+        let brief = prompt.clone();
 
         for _round_no in 0..MAX_ROUNDS {
             self.store.clear_decision(task_id)?;
-            let res = runner
-                .run(
-                    &prompt,
-                    &wt.path,
-                    &cfg,
-                    Arc::clone(&on_event),
-                    session.as_deref(),
-                    self.timeout,
-                )
+            let res = self
+                .run_agent(runner.as_ref(), task_id, &brief, prompt.clone(), &wt.path, &cfg, &on_event, &mut session)
                 .await?;
-            session = res.session_id.clone().or(session);
 
             let mut task = self
                 .store
@@ -960,6 +1023,76 @@ mod tests {
         )
         .unwrap();
         assert_eq!(orch.run_task(task_id, "claude").await.unwrap().status, "done");
+    }
+
+    /// Hangs on its first run, like a looping agent, and finishes on the next one.
+    struct LoopingRunner {
+        store: Store,
+        task_id: i64,
+        calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl Runner for LoopingRunner {
+        fn name(&self) -> &str {
+            "claude"
+        }
+
+        fn resumes(&self) -> bool {
+            true
+        }
+
+        async fn run(
+            &self,
+            prompt: &str,
+            _cwd: &Path,
+            _mcp_config: &Path,
+            on_event: OnEvent,
+            resume: Option<&str>,
+            _timeout: Duration,
+        ) -> Result<RunResult, RunnerError> {
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                on_event(&serde_json::json!({ "session_id": "sess-loop" }));
+                let note = serde_json::to_string(&Nudge { note: "use npm ci".into() })?;
+                self.store.set_meta(&nudge_key(self.task_id), &note).unwrap();
+                std::future::pending::<()>().await;
+            }
+            assert_eq!(resume, Some("sess-loop"));
+            assert!(prompt.contains("use npm ci"), "{prompt}");
+            self.store.mark_done(self.task_id, "claude", "", "done").unwrap();
+            Ok(RunResult { ok: true, ..Default::default() })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_nudge_stops_the_run_and_resumes_it_with_the_note() {
+        let dir = TempDir::new().unwrap();
+        let repo = init_repo(dir.path());
+        let db_path = repo.join(".harness").join("harness.db");
+        std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        let store = Store::open(&db_path).unwrap();
+        store.init().unwrap();
+        let task_id = store.create_task("goal", "", None).unwrap()["task"]["id"].as_i64().unwrap();
+        // Left over from an earlier run: it must not interrupt this one.
+        store.set_meta(&nudge_key(task_id), r#"{"note":"stale"}"#).unwrap();
+
+        let mut runners: HashMap<String, Arc<dyn Runner>> = HashMap::new();
+        let looping = LoopingRunner { store, task_id, calls: AtomicUsize::new(0) };
+        runners.insert("claude".to_string(), Arc::new(looping));
+        let (say, _logs) = make_say_capture();
+        let orch = Orchestrator::new(
+            repo,
+            db_path,
+            PathBuf::from("magi-mcp"),
+            runners,
+            say,
+            make_ask_answers(vec![]),
+            Duration::from_secs(60),
+            None,
+        )
+        .unwrap();
+        let run = tokio::time::timeout(Duration::from_secs(30), orch.run_task(task_id, "claude"));
+        assert_eq!(run.await.expect("nudge never arrived").unwrap().status, "done");
     }
 
     #[test]

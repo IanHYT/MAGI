@@ -110,6 +110,10 @@ impl Runner for ClaudeRunner {
         "claude"
     }
 
+    fn resumes(&self) -> bool {
+        true
+    }
+
     async fn run(
         &self,
         prompt: &str,
@@ -206,6 +210,15 @@ pub fn describe(ev: &Value) -> Option<String> {
         } else {
             Some(parts.join(" | "))
         }
+    } else if t == "user" {
+        // Only failures: successful tool output is long and says little about what went wrong.
+        let failed = ev["message"]["content"].as_array()?.iter().find(|b| b["is_error"] == true)?;
+        let text = failed["content"]
+            .as_str()
+            .map(String::from)
+            .unwrap_or_else(|| failed["content"][0]["text"].as_str().unwrap_or("").to_string());
+        let line: String = text.replace('\n', " ").chars().take(200).collect();
+        Some(format!("tool error: {line}"))
     } else if t == "result" {
         let turns = ev
             .get("num_turns")

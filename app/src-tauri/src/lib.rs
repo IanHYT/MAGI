@@ -443,6 +443,7 @@ fn list_git_branches(repo: &Path) -> Vec<Value> {
         .collect()
 }
 
+mod debug;
 mod plan;
 
 fn coordinator_mode(store: &Store) -> String {
@@ -595,6 +596,8 @@ fn state_snapshot(
         "codegraph_indexed": repo.join(".codegraph").exists(),
         "auto_codegraph": auto_codegraph_enabled(store),
         "token_savers": store.get_meta("token_savers").ok().flatten().as_deref() != Some("false"),
+        "proposals": debug::proposals(store),
+        "auto_prod": debug::auto_prod(store),
         "tasks": tasks,
         "branches": branches,
         "backup_providers": backup_providers,
@@ -657,6 +660,7 @@ fn build_orchestrator_with(
     let tests_failed_say = Arc::clone(&tests_failed);
     let mode_store = Store::open(db_path).map_err(|e| e.to_string())?;
     let app_say = app.clone();
+    let history = mode_store.clone();
     let usage_say = Arc::clone(&usage);
     let say: SayFn = Arc::new(move |level: &str, msg: &str| {
         if level == "err" && msg.starts_with("tests (") {
@@ -669,6 +673,7 @@ fn build_orchestrator_with(
             "error" => "err",
             other => other,
         };
+        let _ = history.log_event(task_id, lvl, msg);
         let _ = app_say.emit(
             "magi://log",
             json!({
@@ -850,6 +855,7 @@ fn spawn_agent_task(
                     "msg": "Denied by user — task left open",
                 }),
             );
+            let _ = store.log_event(task_id, "warn", "Denied by user — task left open");
             emit_state(&app_bg, &repo, &store, &usage);
             if let Ok(mut g) = running_cleanup.lock() {
                 g.remove(&task_id);
@@ -875,6 +881,7 @@ fn spawn_agent_task(
                 "msg": format!("auto-dispatched ({strength_bg} -> {chosen_model})"),
             }),
         );
+        let _ = store.log_event(task_id, "ok", &format!("auto-dispatched ({strength_bg} -> {chosen_model})"));
         emit_state(&app_bg, &repo, &store, &usage);
 
         // Emit state every 2s while running so in_progress/needs_input/blocked/done appear live.
@@ -897,6 +904,7 @@ fn spawn_agent_task(
         match result {
             Ok(task) => {
                 let status = task.status.clone();
+                let _ = store.log_event(task_id, "ok", &format!("task finished ({status})"));
                 let _ = app_bg.emit(
                     "magi://log",
                     json!({
@@ -973,6 +981,7 @@ fn spawn_agent_task(
             Err(err) => {
                 let reason = format!("Task failed: {err} — choose Retry to re-run, Skip, or Abort.");
                 let _ = store.block_task(task_id, &agent_bg, &reason);
+                let _ = store.log_event(task_id, "err", &reason);
                 let _ = app_bg.emit(
                     "magi://log",
                     json!({
@@ -1989,6 +1998,7 @@ async fn build_balthasar_system_prompt(
 ) -> String {
     let power_mode = store.get_power_mode().unwrap_or_else(|_| "normal".to_string());
     let tasks = store.list_tasks(None, None).unwrap_or_default();
+    let numbers = debug::numbers(&tasks);
     let task_lines = if tasks.is_empty() {
         "none".to_string()
     } else {
@@ -1999,9 +2009,9 @@ async fn build_balthasar_system_prompt(
                 let owner = t.owner_agent.as_deref().unwrap_or("unassigned");
                 let summary = t.summary.as_deref().unwrap_or("");
                 if summary.is_empty() {
-                    format!("#{} [{}] ({}) {}", t.id, t.status, owner, t.title)
+                    format!("#{} [{}] ({}) {}", numbers[&t.id], t.status, owner, t.title)
                 } else {
-                    format!("#{} [{}] ({}) {} — {}", t.id, t.status, owner, t.title, summary)
+                    format!("#{} [{}] ({}) {} — {}", numbers[&t.id], t.status, owner, t.title, summary)
                 }
             })
             .collect::<Vec<_>>()
@@ -2357,7 +2367,15 @@ async fn local_chat(
     mut messages: Vec<magi_runners::ChatMessage>,
 ) -> Result<Value, String> {
     match apply_skill(&mut messages)? {
-        Ok(draft) => Ok(as_draft(local_chat_model(state, messages).await?, draft)),
+        Ok(draft) => {
+            let store = state.ctx_clone()?.2;
+            let reply = local_chat_model(state, messages).await?;
+            // A skill draft is text to save, so nothing in it is a request to act.
+            Ok(match draft {
+                Some(_) => as_draft(reply, draft),
+                None => debug::take_actions(reply, &store),
+            })
+        }
         Err(reply) => Ok(reply),
     }
 }
@@ -2367,7 +2385,9 @@ async fn local_chat_model(
     messages: Vec<magi_runners::ChatMessage>,
 ) -> Result<Value, String> {
     let (repo, _db, store) = state.ctx_clone()?;
-    let system = build_balthasar_system_prompt(&repo, &store, &messages).await;
+    let mut system = build_balthasar_system_prompt(&repo, &store, &messages).await;
+    let latest = messages.iter().rev().find(|m| m.role == "user").map_or("", |m| m.content.as_str());
+    system.push_str(&debug::context(&repo, &store, &state, latest));
     if coordinator_mode(&store) == "claude" {
         let mut prompt = system.clone();
         prompt.push_str("\n\nConversation:\n");
@@ -2415,7 +2435,14 @@ async fn escalate_haiku(
     mut messages: Vec<magi_runners::ChatMessage>,
 ) -> Result<Value, String> {
     match apply_skill(&mut messages)? {
-        Ok(draft) => Ok(as_draft(escalate_haiku_model(state, messages).await?, draft)),
+        Ok(draft) => {
+            let store = state.ctx_clone()?.2;
+            let reply = escalate_haiku_model(state, messages).await?;
+            Ok(match draft {
+                Some(_) => as_draft(reply, draft),
+                None => debug::take_actions(reply, &store),
+            })
+        }
         Err(reply) => Ok(reply),
     }
 }
@@ -2425,7 +2452,9 @@ async fn escalate_haiku_model(
     messages: Vec<magi_runners::ChatMessage>,
 ) -> Result<Value, String> {
     let (repo, _db, store) = state.ctx_clone()?;
-    let system = build_balthasar_system_prompt(&repo, &store, &messages).await;
+    let mut system = build_balthasar_system_prompt(&repo, &store, &messages).await;
+    let latest = messages.iter().rev().find(|m| m.role == "user").map_or("", |m| m.content.as_str());
+    system.push_str(&debug::context(&repo, &store, &state, latest));
 
     let mut prompt = system.clone();
     prompt.push_str("\n\nConversation:\n");
@@ -3060,6 +3089,10 @@ pub fn run() {
             save_magi_md,
             set_auto_codegraph,
             set_token_savers,
+            debug::task_history,
+            debug::prod_task,
+            debug::settle_proposal,
+            debug::set_auto_prod,
             graph_lookup,
             graph_map,
             set_coordinator_mode,

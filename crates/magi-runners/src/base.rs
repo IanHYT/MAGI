@@ -40,6 +40,11 @@ pub struct RunResult {
 pub trait Runner: Send + Sync {
     fn name(&self) -> &str;
 
+    /// Whether `resume` picks the earlier conversation back up.
+    fn resumes(&self) -> bool {
+        false
+    }
+
     async fn run(
         &self,
         prompt: &str,

@@ -1124,6 +1124,7 @@
     padding-bottom: 0;
   }
 
+  .tree-prod-btn { background: transparent; border: 1px solid currentColor; color: inherit; font: inherit; font-size: 10px; line-height: 1; padding: 2px 5px; margin-left: 4px; flex-shrink: 0; cursor: pointer; }
   .tree-kill-btn {
     background: #1a0302;
     border: 1px solid var(--red-dark);
@@ -2485,7 +2486,10 @@
       if (!isTauri) {
         return null;
       }
-      return tauri.core.invoke(cmd, args);
+      const res = await tauri.core.invoke(cmd, args);
+      // A BALTHASAR answer can leave an approval on a tree.
+      if (cmd === 'local_chat' || cmd === 'escalate_haiku') setTimeout(syncLiveState);
+      return res;
     },
     async onEvent(name, cb) {
       if (!isTauri || !tauri.event || typeof tauri.event.listen !== 'function') {
@@ -2755,6 +2759,13 @@ function refreshDrawer() {
         <div class="setting-row">
           <button data-set-savers="true" class="${tokenSavers ? 'active-demo' : ''}">On</button>
           <button data-set-savers="false" class="${!tokenSavers ? 'active-demo' : ''}">Off</button>
+        </div>
+      </div>
+      <div class="setting-group">
+        <div class="setting-label">PROD A LOOPING AGENT ONCE, WITHOUT ASKING</div>
+        <div class="setting-row">
+          <button data-set-autoprod="true" class="${autoProd ? 'active-demo' : ''}">On</button>
+          <button data-set-autoprod="false" class="${!autoProd ? 'active-demo' : ''}">Off</button>
         </div>
       </div>
       <div class="setting-group">
@@ -3364,6 +3375,7 @@ let activeBalthasarTree = null;
 let LAST_DIAG = null;
 let autoCodegraph = true;
 let tokenSavers = true;
+let autoProd = true;
 
 let claudeResetTargetMs = null;
 
@@ -4095,6 +4107,16 @@ $('d-log').addEventListener('click', async (e) => {
     await applyCoordinatorMode(cm);
     return;
   }
+  const ap = e.target.dataset.setAutoprod;
+  if (ap === 'true' || ap === 'false') {
+    autoProd = ap === 'true';
+    if (window.MAGI_BRIDGE.isTauri) {
+      try { await window.MAGI_BRIDGE.invoke('set_auto_prod', { enabled: autoProd }); }
+      catch (err) { termLog('MAGI', 'ERR', 'set_auto_prod failed: ' + err, 'err'); }
+    }
+    if (drawerTarget && drawerTarget.kind === 'settings') refreshDrawer();
+    return;
+  }
   const ts = e.target.dataset.setSavers;
   if (ts === 'true' || ts === 'false') {
     tokenSavers = ts === 'true';
@@ -4681,6 +4703,25 @@ const LIVE_ACTIVITY = new Map();   // taskId -> { text, startedAt, lvl, running 
 const COLLAPSED_TASKS = new Set(); // taskId
 const ARMED_TASKS = new Set();     // taskIds showing CONFIRM KILL
 let LIVE_TASKS = [];
+let LIVE_PROPOSALS = {};           // taskId -> what BALTHASAR asks to do to it
+const HISTORY_LOADED = new Set();  // taskIds whose saved run log has been asked for
+const PRODDED = new Set();         // taskIds already offered to the automatic prod
+
+// A restarted window has no lines yet; the saved run history fills them back in.
+function loadHistory(tasks) {
+  if (!window.MAGI_BRIDGE.isTauri) return;
+  for (const t of tasks) {
+    if (HISTORY_LOADED.has(t.id)) continue;
+    HISTORY_LOADED.add(t.id);
+    if (getTaskLogs(t.id).length) continue;
+    window.MAGI_BRIDGE.invoke('task_history', { taskId: t.id }).then(events => {
+      const logs = getTaskLogs(t.id);
+      if (!events || !events.length || logs.length) return;
+      logs.push(...events.map(e => ({ ts: new Date(e.created_at).toTimeString().slice(0, 8), msg: e.msg, lvl: e.level })));
+      applyLiveState({ tasks: LIVE_TASKS });
+    }).catch(err => termLog('MAGI', 'HISTORY', String(err), 'err'));
+  }
+}
 let LIVE_BRANCHES = [];
 
 function fmtElapsed(ms) {
@@ -4720,6 +4761,12 @@ setInterval(() => {
     if (!act.running) continue;
     const last = act.lastEventAt || act.startedAt;
     const reason = LIVE_PROMPTS.has(tid) ? '' : stuckReason(tid, now - last);
+    // Silence may just be a long command, so only a visible loop is prodded.
+    if (reason.startsWith('repeat') && !PRODDED.has(tid) && window.MAGI_BRIDGE.isTauri) {
+      PRODDED.add(tid);
+      window.MAGI_BRIDGE.invoke('prod_task', { taskId: tid, note: `You are ${reason}. Try a different approach, or call block_task.`, auto: true })
+        .catch(err => termLog('MAGI', 'PROD', `not prodding task: ${err}`, 'warn'));
+    }
     if (reason || act.stuck) {
       act.stuck = reason;
       updateTreeActivityDom(tid);
@@ -4732,7 +4779,7 @@ setInterval(() => {
 
 // Silence alone is weak evidence: a test run is quiet for minutes, and a looping agent is noisy.
 function stuckReason(tid, quietFor) {
-  const did = agentLines(tid).filter(l => !AGENT_PLAN.test(l.msg)).slice(-8).map(l => l.msg.replace(AGENT_LINE, ''));
+  const did = agentLines(tid).filter(l => !AGENT_PLAN.test(l.msg) && !l.msg.includes('> tool error: ')).slice(-8).map(l => l.msg.replace(AGENT_LINE, ''));
   const repeated = did.find(m => did.filter(x => x === m).length >= 5);
   if (repeated) return `repeating itself: ${repeated}`;
   const inCommand = /^(running:|tool:Bash|Bash\b)/.test(did.at(-1) || '');
@@ -4875,7 +4922,7 @@ function renderLiveTreeNode(task, byParent) {
   let cls = 'tree' + (isRoot ? ' root' : '');
   if (COLLAPSED_TASKS.has(task.id)) cls += ' collapsed';
   if (ARMED_TASKS.has(task.id)) cls += ' kill-armed';
-  if (LIVE_PROMPTS.has(task.id) || task.status === 'needs_input') cls += ' alert-y';
+  if (LIVE_PROMPTS.has(task.id) || LIVE_PROPOSALS[task.id] || task.status === 'needs_input') cls += ' alert-y';
   else if (task.status === 'blocked' || task.status === 'cancelled') cls += ' alert-r';
   el.className = cls;
 
@@ -4912,7 +4959,7 @@ function renderLiveTreeNode(task, byParent) {
   el.dataset.taskId = String(task.id);
   el.dataset.taskStatus = task.status;
   el.innerHTML =
-    `<div class="tree-head"><b>${escapeHtml(owner)}</b><span>${taskNumber(task)} ${escapeHtml(task.title)}<em class="fold-badge"></em><br><small>${escapeHtml(task.status)} • ${escapeHtml(created)}</small></span><button type="button" class="tree-kill-btn" title="Kill task tree">✕</button></div>` +
+    `<div class="tree-head"><b>${escapeHtml(owner)}</b><span>${taskNumber(task)} ${escapeHtml(task.title)}<em class="fold-badge"></em><br><small>${escapeHtml(task.status)} • ${escapeHtml(created)}</small></span>${task.status === 'in_progress' && task.owner_agent ? '<button type="button" class="tree-prod-btn" title="Stop this agent and resume it with a correction">⟳</button>' : ''}<button type="button" class="tree-kill-btn" title="Kill task tree">✕</button></div>` +
     `<div class="kill-confirm-bar"><button type="button" class="btn-confirm-kill">[ CONFIRM KILL ]</button><button type="button" class="btn-cancel-kill">[ cancel ]</button></div>` +
     `<div class="trunk">${steps.map(([s, stCls, label], i) => {
       const w = stCls.includes('done') ? '100%' : stCls.includes('active') ? '55%' : '0%';
@@ -4932,6 +4979,17 @@ function renderLiveTreeNode(task, byParent) {
       el.classList.remove('kill-armed');
     }
   });
+
+  const prodBtn = el.querySelector('.tree-prod-btn');
+  if (prodBtn) {
+    prodBtn.onclick = async e => {
+      e.stopPropagation();
+      const note = (window.prompt(`Correction for ${owner} on ${taskNumber(task)}. It stops, then resumes with this:`) || '').trim();
+      if (!note) return;
+      try { await window.MAGI_BRIDGE.invoke('prod_task', { taskId: task.id, note, auto: false }); }
+      catch (err) { termLog('MAGI', 'PROD', String(err), 'err'); }
+    };
+  }
 
   el.taskId = task.id;
   el.taskData = task;
@@ -4966,6 +5024,17 @@ function renderLiveTreeNode(task, byParent) {
         await window.MAGI_BRIDGE.invoke('answer_prompt', { taskId: task.id, answer });
         el.hint = '';
         await syncLiveState();
+      },
+    };
+  } else if (LIVE_PROPOSALS[task.id]) {
+    const p = LIVE_PROPOSALS[task.id];
+    pendingOptions = {
+      ask: `BALTHASAR suggests: ${p.action}${p.agent ? ` to ${p.agent} ${p.strength || ''}` : ''} ${taskNumber(task)}\n${p.note}`,
+      options: ['Approve', 'Dismiss'],
+      kind: 'warn',
+      resolve: async opt => {
+        try { await window.MAGI_BRIDGE.invoke('settle_proposal', { taskId: task.id, approve: opt === 'Approve' }); }
+        finally { await syncLiveState(); }
       },
     };
   } else if (task.status === 'needs_input' || task.status === 'blocked') {
@@ -5113,8 +5182,14 @@ function applyLiveState(state) {
     magiBackupReason = magiBackup ? 'LOW POWER LOCKDOWN ACTIVE' : '';
     renderMagi();
   }
+  if (state.proposals) LIVE_PROPOSALS = state.proposals;
+  if (typeof state.auto_prod === 'boolean' && state.auto_prod !== autoProd) {
+    autoProd = state.auto_prod;
+    if (drawerTarget && drawerTarget.kind === 'settings') refreshDrawer();
+  }
   if (!Array.isArray(state.tasks)) return;
   LIVE_TASKS = state.tasks;
+  loadHistory(LIVE_TASKS);
   const byParent = new Map();
   const ids = new Set(LIVE_TASKS.map(t => t.id));
   const roots = [];

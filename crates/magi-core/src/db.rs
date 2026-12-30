@@ -76,6 +76,15 @@ CREATE TABLE IF NOT EXISTS meta (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL
 );
+-- Every line of every run, so the trees and BALTHASAR read the same history after a restart.
+CREATE TABLE IF NOT EXISTS run_events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  task_id INTEGER NOT NULL,
+  level TEXT NOT NULL,
+  msg TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+);
+CREATE INDEX IF NOT EXISTS idx_run_events_task ON run_events(task_id, id);
 CREATE TABLE IF NOT EXISTS agent_runs (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   task_id INTEGER REFERENCES tasks(id),
@@ -167,6 +176,14 @@ pub struct TaskUpdate {
     pub agent_id: String,
     pub stage: Option<String>,
     pub summary: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RunEvent {
+    pub task_id: i64,
+    pub level: String,
+    pub msg: String,
     pub created_at: String,
 }
 
@@ -349,6 +366,91 @@ impl Store {
         })
     }
 
+    pub fn log_event(&self, task_id: i64, level: &str, msg: &str) -> Result<(), CoreError> {
+        self.tx(|conn| {
+            conn.execute(
+                "INSERT INTO run_events(task_id, level, msg) VALUES (?1,?2,?3)",
+                params![task_id, level, msg],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// The newest `limit` lines of one task, oldest first.
+    pub fn run_events(&self, task_id: i64, limit: i64) -> Result<Vec<RunEvent>, CoreError> {
+        self.tx(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT task_id, level, msg, created_at FROM
+                   (SELECT * FROM run_events WHERE task_id=?1 ORDER BY id DESC LIMIT ?2)
+                 ORDER BY id",
+            )?;
+            let events = stmt
+                .query_map(params![task_id, limit], |row| {
+                    Ok(RunEvent { task_id: row.get(0)?, level: row.get(1)?, msg: row.get(2)?, created_at: row.get(3)? })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(events)
+        })
+    }
+
+    /// What one task's agents reported and said to each other, newest last. Reads nothing away from them.
+    pub fn task_notes(&self, task_id: i64) -> Result<Vec<String>, CoreError> {
+        self.tx(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT line FROM (
+                   SELECT created_at, agent_id || ' reported ' || COALESCE(stage,'') || ': ' || summary AS line
+                     FROM task_updates WHERE task_id=?1
+                   UNION ALL
+                   SELECT created_at, from_agent || ' to ' || to_agent || ': ' || body FROM messages WHERE task_id=?1
+                 ) ORDER BY created_at",
+            )?;
+            let lines = stmt
+                .query_map(params![task_id], |row| row.get(0))?
+                .collect::<Result<Vec<String>, _>>()?;
+            Ok(lines)
+        })
+    }
+
+    /// Reads and removes a value in one step, so only one caller acts on it.
+    pub fn take_meta(&self, key: &str) -> Result<Option<String>, CoreError> {
+        self.tx(|conn| {
+            let value = conn
+                .query_row("SELECT value FROM meta WHERE key=?1", params![key], |r| r.get(0))
+                .optional()?;
+            conn.execute("DELETE FROM meta WHERE key=?1", params![key])?;
+            Ok(value)
+        })
+    }
+
+    pub fn meta_with_prefix(&self, prefix: &str) -> Result<Vec<(String, String)>, CoreError> {
+        self.tx(|conn| {
+            let mut stmt = conn.prepare("SELECT key, value FROM meta WHERE substr(key,1,length(?1))=?1")?;
+            let rows = stmt
+                .query_map(params![prefix], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+    }
+
+    /// Puts an interrupted task back on the board so an agent can claim it again.
+    pub fn reopen(&self, task_id: i64) -> Result<(), CoreError> {
+        self.tx(|conn| {
+            conn.execute(
+                &format!(
+                    "UPDATE tasks SET status='open', owner_agent=NULL, pending_question=NULL, pending_options=NULL,
+                     decision=NULL, decision_note=NULL, updated_at={NOW_SQL}
+                     WHERE id=?1 AND status NOT IN ('done','cancelled')"
+                ),
+                params![task_id],
+            )?;
+            conn.execute(
+                &format!("UPDATE agent_runs SET status='stopped', ended_at={NOW_SQL} WHERE task_id=?1 AND status='running'"),
+                params![task_id],
+            )?;
+            Ok(())
+        })
+    }
+
     pub fn get_power_mode(&self) -> Result<String, CoreError> {
         self.tx(|conn| {
             let val: Option<String> = conn
@@ -405,6 +507,11 @@ impl Store {
                     conn.execute("DELETE FROM task_updates WHERE task_id = ?1", params![id])?;
                     conn.execute("DELETE FROM agent_runs WHERE task_id = ?1", params![id])?;
                     conn.execute("DELETE FROM messages WHERE task_id = ?1", params![id])?;
+                    conn.execute("DELETE FROM run_events WHERE task_id = ?1", params![id])?;
+                    conn.execute(
+                        "DELETE FROM meta WHERE key IN ('nudge:' || ?1, 'proposal:' || ?1, 'prodded:' || ?1)",
+                        params![id],
+                    )?;
                 }
                 // Delete deepest first to satisfy parent_id foreign keys.
                 removed.sort_by(|a, b| b.depth.cmp(&a.depth).then_with(|| b.id.cmp(&a.id)));
