@@ -2506,7 +2506,7 @@ async fn plan_goal(
             "[agent: {} | strength: {}]\n{}",
             spec.agent, spec.strength, spec.description
         );
-        let child_desc = with_why(child_desc, spec);
+        let child_desc = with_why(child_desc, &spec);
         let child_res = store
             .create_task(&spec.title, &child_desc, Some(parent_id))
             .map_err(|e| e.to_string())?;
