@@ -943,6 +943,20 @@
   .trees-col {
     min-width: 0;
   }
+  #canvas > * { zoom: var(--tree-zoom, 1); }
+  .zoom-ctl { white-space: nowrap; margin-right: 10px; }
+  .zoom-ctl button, #guardrails button, #guardrails input, #guardrails select { background: transparent; border: 1px solid currentColor; color: inherit; font: inherit; padding: 2px 8px; }
+  .zoom-ctl button, #guardrails button { cursor: pointer; }
+  #guardrails { border: 1px solid currentColor; padding: 6px 10px; margin-bottom: 8px; font-size: 11px; }
+  #guardrails summary { cursor: pointer; letter-spacing: .14em; }
+  #rule-list { list-style: none; margin: 6px 0; padding: 0 0 0 4px; max-height: 160px; overflow-y: auto; }
+  #rule-list li { display: flex; gap: 10px; align-items: center; padding: 2px 0 2px 10px; border-left: 2px solid currentColor; }
+  #rule-list li > span:first-child { flex: 1; }
+  #rule-list small { opacity: .7; }
+  #rule-list .fresh { color: var(--mint); }
+  #rule-list .proposed { color: var(--yellow); }
+  #guardrails option { background: #000; }
+  #rule-form { display: flex; gap: 6px; flex-wrap: wrap; }
 
   /* ================= MAIN CANVAS: DELEGATION TREES ================= */
   .canvas-header {
@@ -2357,12 +2371,23 @@
       <div class="canvas-header">
         <span>DELEGATION TREES // CLICK HEADER TO FOLD • CLICK TRUNK OR MAGI NODE TO INSPECT &amp; CHAT</span>
         <button type="button" id="btn-jump-failed" hidden></button>
+        <span class="zoom-ctl"><button type="button" id="btn-zoom-out" title="Zoom out (Ctrl + scroll)">−</button><button type="button" id="btn-zoom-reset" title="Back to 100%">100%</button><button type="button" id="btn-zoom-in" title="Zoom in">+</button><button type="button" id="btn-zoom-fit" title="Fit every tree">FIT</button></span>
         <div class="canvas-legend">
           <span><i class="legend-dot" style="background:var(--mint)"></i>DONE/SYNC</span>
           <span><i class="legend-dot" style="background:var(--yellow)"></i>NEEDS INPUT</span>
           <span><i class="legend-dot" style="background:var(--red)"></i>FAILED/BLOCKED</span>
         </div>
       </div>
+      <details id="guardrails" open>
+        <summary></summary>
+        <ul id="rule-list"></ul>
+        <form id="rule-form">
+          <input id="rule-text" placeholder="rule, in your words">
+          <select id="rule-kind"><option value="forbid">new code may not contain</option><option value="run">command must pass</option></select>
+          <input id="rule-value" placeholder="innerHTML" required>
+          <button type="submit">ADD RULE</button>
+        </form>
+      </details>
       <div id="canvas"></div>
     </div>
   </section>
@@ -4172,6 +4197,86 @@ function failedTrees() {
     .filter(t => t.dataset.taskStatus === 'blocked' || t.querySelector('.stage.fail:not(.dead)'));
 }
 
+// ---- tree zoom ----
+function setTreeZoom(z) {
+  const zoom = Math.min(1.5, Math.max(0.2, z));
+  $('canvas').style.setProperty('--tree-zoom', zoom);
+  $('btn-zoom-reset').textContent = Math.round(zoom * 100) + '%';
+  localStorage.setItem('magi-tree-zoom', zoom);
+}
+const treeZoom = () => Number(localStorage.getItem('magi-tree-zoom')) || 1;
+$('btn-zoom-out').onclick = () => setTreeZoom(treeZoom() / 1.25);
+$('btn-zoom-in').onclick = () => setTreeZoom(treeZoom() * 1.25);
+$('btn-zoom-reset').onclick = () => setTreeZoom(1);
+$('btn-zoom-fit').onclick = () => {
+  setTreeZoom(1);
+  const c = $('canvas');
+  setTreeZoom(Math.min(1, c.clientWidth / c.scrollWidth, (window.innerHeight * 0.8) / c.scrollHeight));
+  c.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+};
+$('canvas').addEventListener('wheel', e => {
+  if (!e.ctrlKey) return;
+  e.preventDefault();
+  setTreeZoom(treeZoom() * (e.deltaY > 0 ? 1 / 1.1 : 1.1));
+}, { passive: false });
+setTreeZoom(treeZoom());
+
+// ---- guardrails ----
+let rulesShown = '';
+async function renderGuardrails() {
+  let data = { rules: [], today: '' };
+  if (window.MAGI_BRIDGE.isTauri) {
+    try { data = await window.MAGI_BRIDGE.invoke('list_rules'); }
+    catch (err) { $('rule-list').textContent = String(err); rulesShown = ''; return; }
+  }
+  const key = JSON.stringify(data);
+  if (key === rulesShown) return;
+  rulesShown = key;
+  const row = (text, note, cls, actions = []) => {
+    const li = document.createElement('li');
+    li.className = cls;
+    const name = document.createElement('span');
+    name.textContent = text;
+    const small = document.createElement('small');
+    small.textContent = note;
+    li.append(name, small);
+    for (const [label, run] of actions) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.textContent = label;
+      b.onclick = run;
+      li.appendChild(b);
+    }
+    return li;
+  };
+  const settle = (index, text, keep) => () => window.MAGI_BRIDGE.invoke('settle_rule', { index, text, keep })
+    .catch(err => termLog('MAGI', 'RULES', String(err), 'err')).then(renderGuardrails);
+  $('rule-list').replaceChildren(
+    row('No syntax errors, debugger, conflict markers or skipped tests', 'built in', ''),
+    row('The project\'s tests and lint must pass', 'built in', ''),
+    ...data.rules.map((r, i) => {
+      const what = r.forbid ? `forbids ${r.forbid}` : `runs ${r.run}`;
+      if (!r.approved) return row(r.text, `${what} • proposed by ${r.by} ${r.added} • waiting on you`, 'proposed',
+        [['APPROVE', settle(i, r.text, true)], ['DISMISS', settle(i, r.text, false)]]);
+      const fresh = r.added === data.today;
+      return row(r.text, `${what} • added ${r.added} by ${r.by}${fresh ? ' • NEW' : ''}`, fresh ? 'fresh' : '', [['✕', settle(i, r.text, false)]]);
+    }));
+  const waiting = data.rules.filter(r => !r.approved).length;
+  document.querySelector('#guardrails summary').textContent =
+    `GUARDRAILS // ${data.rules.length - waiting + 2} ENFORCED${waiting ? ` • ${waiting} WAITING ON YOU` : ''}`;
+}
+$('rule-form').onsubmit = async e => {
+  e.preventDefault();
+  if (!window.MAGI_BRIDGE.isTauri) return;
+  try {
+    await window.MAGI_BRIDGE.invoke('add_rule', { text: $('rule-text').value, kind: $('rule-kind').value, value: $('rule-value').value });
+    e.target.reset();
+  } catch (err) { termLog('MAGI', 'RULES', String(err), 'err'); }
+  renderGuardrails();
+};
+// Proposals arrive while agents run, and the repo can change under us.
+setInterval(renderGuardrails, 3000);
+
 (() => {
   const btn = $('btn-jump-failed');
   let next = 0;
@@ -4590,7 +4695,9 @@ setInterval(() => {
   for (const [tid, act] of LIVE_ACTIVITY.entries()) {
     if (!act.running) continue;
     const last = act.lastEventAt || act.startedAt;
-    const shouldStick = !LIVE_PROMPTS.has(tid) && (now - last) >= 45000;
+    // Antigravity reports nothing while it works, so silence only means something once it nears its time limit.
+    const quiet = LIVE_TASKS.find(t => t.id === tid)?.owner_agent === 'antigravity' ? 600000 : 45000;
+    const shouldStick = !LIVE_PROMPTS.has(tid) && (now - last) >= quiet;
     if (shouldStick && !act.stuck) {
       act.stuck = true;
       updateTreeActivityDom(tid);

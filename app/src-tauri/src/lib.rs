@@ -2462,6 +2462,44 @@ fn parse_strength_from_desc(desc: &str) -> String {
     }
 }
 
+#[tauri::command]
+fn list_rules(state: State<'_, AppState>) -> Result<Value, String> {
+    let (repo, _db, store) = state.ctx_clone()?;
+    let rules = magi_core::rules::load(&repo).map_err(|e| e.to_string())?;
+    Ok(json!({ "rules": rules, "today": store.today().map_err(|e| e.to_string())? }))
+}
+
+#[tauri::command]
+fn add_rule(state: State<'_, AppState>, text: String, kind: String, value: String) -> Result<(), String> {
+    let (repo, _db, store) = state.ctx_clone()?;
+    let value = value.trim().to_string();
+    let rule = magi_core::rules::Rule {
+        text: if text.trim().is_empty() { value.clone() } else { text.trim().to_string() },
+        forbid: (kind == "forbid").then(|| value.clone()),
+        run: (kind == "run").then_some(value),
+        added: store.today().map_err(|e| e.to_string())?,
+        by: "you".to_string(),
+        approved: true,
+    };
+    magi_core::rules::add(&repo, rule).map(|_| ()).map_err(|e| e.to_string())
+}
+
+/// Approve a proposal, or remove a rule. `text` guards against the list having changed since it was drawn.
+#[tauri::command]
+fn settle_rule(state: State<'_, AppState>, index: usize, text: String, keep: bool) -> Result<(), String> {
+    let (repo, _db, _store) = state.ctx_clone()?;
+    let mut rules = magi_core::rules::load(&repo).map_err(|e| e.to_string())?;
+    if rules.get(index).map(|r| r.text.as_str()) != Some(text.as_str()) {
+        return Err("the rules changed; try again".to_string());
+    }
+    if keep {
+        rules[index].approved = true;
+    } else {
+        rules.remove(index);
+    }
+    magi_core::rules::save(&repo, &rules).map_err(|e| e.to_string())
+}
+
 /// The planner's reason for a subtask lives on the task, so a plan reviewed later still has it.
 fn with_why(desc: String, spec: &magi_runners::Subtask) -> String {
     if spec.why.is_empty() {
@@ -2970,6 +3008,9 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             pick_folder,
+            list_rules,
+            add_rule,
+            settle_rule,
             answer_prompt,
             save_tree_snapshot,
             set_repo,

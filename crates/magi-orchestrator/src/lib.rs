@@ -234,6 +234,13 @@ impl Orchestrator {
         if self.setting_on("token_savers")? {
             prompt.push_str(TOKEN_SAVER_RULES);
         }
+        for rule in magi_core::rules::load(&self.repo)?.iter().filter(|r| r.approved) {
+            let how = rule.forbid.as_deref().map_or_else(
+                || format!("`{}` must pass", rule.run.as_deref().unwrap_or("")),
+                |pattern| format!("new code may not contain `{pattern}`"),
+            );
+            prompt.push_str(&format!("- Project guardrail: {} ({how}).\n", rule.text));
+        }
         // Overrides typed at plan approval (or before launch) go straight into the first prompt.
         let notes = self.store.take_user_notes(agent, task_id)?;
         if !notes.is_empty() {
@@ -381,7 +388,15 @@ impl Orchestrator {
             }
         }
         if task.status == "done" && task.branch_name.as_deref().is_some_and(|b| !b.is_empty()) {
+            // The fix has to be read before the merge removes its branch.
+            let summary = format!("{} {}", task.title, task.summary.as_deref().unwrap_or(""));
+            let fixed_a_bug = ["fix", "bug"].iter().any(|w| summary.to_lowercase().contains(w));
+            let patch = match task.branch_name.as_deref() {
+                Some(branch) if fixed_a_bug => self.wt.diff(branch, "HEAD").await?.1,
+                _ => String::new(),
+            };
             self.review_and_merge(&task, agent).await?;
+            self.propose_rule(&summary, &patch).await?;
         } else {
             (self.say)(
                 "warn",
@@ -473,6 +488,10 @@ impl Orchestrator {
 
     /// Only ever asks the model on this machine, with the one picked in the app.
     async fn local_choice(&self, question: &str, options: &[String]) -> Option<(usize, String)> {
+        self.local_router().choose(question, options).await
+    }
+
+    fn local_router(&self) -> BackupPowerRouter {
         let mut providers = load_providers(Some(&self.repo));
         providers.retain(|p| p.name == "ollama");
         if let Ok(Some(model)) = self.store.get_meta("ollama_model") {
@@ -480,7 +499,30 @@ impl Orchestrator {
                 providers.iter_mut().for_each(|p| p.model = model.trim().to_string());
             }
         }
-        BackupPowerRouter::new(Some(providers)).choose(question, options).await
+        BackupPowerRouter::new(Some(providers))
+    }
+
+    /// A rule the local model suggests after a fix. It is listed for the human and does nothing until approved.
+    async fn propose_rule(&self, report: &str, patch: &str) -> Result<(), OrchestratorError> {
+        let removed: Vec<&str> = patch.lines().filter(|l| l.starts_with('-') && !l.starts_with("---")).map(|l| &l[1..]).collect();
+        if removed.is_empty() {
+            return Ok(());
+        }
+        let Some((text, forbid)) = self.local_router().propose_rule(report, &removed.join("\n")).await else {
+            return Ok(());
+        };
+        let rule = magi_core::rules::Rule {
+            text: text.clone(),
+            forbid: Some(forbid),
+            run: None,
+            added: self.store.today()?,
+            by: "MAGI".to_string(),
+            approved: false,
+        };
+        if magi_core::rules::add(&self.repo, rule)? {
+            (self.say)("warn", &format!("proposed guardrail, waiting for your approval: {text}"));
+        }
+        Ok(())
     }
 
     /// Keeps every choice made without the human where they can read it.

@@ -552,6 +552,11 @@ impl Store {
         })
     }
 
+    /// Today's date where the user is, for stamping rules.
+    pub fn today(&self) -> Result<String, CoreError> {
+        self.tx(|conn| Ok(conn.query_row("SELECT date('now','localtime')", [], |row| row.get(0))?))
+    }
+
     /// Takes back "done" from work the merge gate refused, so it shows as stuck with the reason.
     pub fn fail_checks(&self, task_id: i64, report: &str) -> Result<Task, CoreError> {
         self.tx(|conn| {

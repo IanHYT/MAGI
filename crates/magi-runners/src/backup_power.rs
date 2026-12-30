@@ -218,6 +218,14 @@ fn needs_human(question: &str, options: &[String]) -> bool {
     risky || options.iter().any(|o| matches!(o.to_lowercase().as_str(), "approve" | "reject"))
 }
 
+fn parse_rule(text: &str, removed: &str) -> Option<(String, String)> {
+    let text = strip_think_tags(text);
+    let value: Value = serde_json::from_str(&text[text.find('{')?..=text.rfind('}')?]).ok()?;
+    let forbid = value.get("forbid")?.as_str()?.trim();
+    let rule = value.get("text")?.as_str()?.trim();
+    (forbid.len() >= 4 && !rule.is_empty() && removed.contains(forbid)).then(|| (rule.to_string(), forbid.to_string()))
+}
+
 fn parse_choice(text: &str, count: usize) -> Option<(usize, String)> {
     let text = strip_think_tags(text);
     let json = &text[text.find('{')?..=text.rfind('}')?];
@@ -697,6 +705,27 @@ impl BackupPowerRouter {
         parse_choice(&text, options.len())
     }
 
+    /// After a bug fix, asks for a pattern that would have caught it. `removed` is the code the fix took out,
+    /// and the pattern must appear in it, which keeps the model from inventing rules.
+    pub async fn propose_rule(&self, report: &str, removed: &str) -> Option<(String, String)> {
+        let system = "A bug was just fixed. If the bug came from a specific call or construct that new code should never \
+            use again, name it. Reply ONLY with JSON: {\"forbid\": \"exact short code text from the removed lines\", \
+            \"text\": \"the rule in under ten plain words\"}, or {} if there is no such general rule. Most fixes have none. /no_think";
+        let messages = [ChatMessage {
+            role: "user".to_string(),
+            content: format!(
+                "Report:\n{}\n\nRemoved lines:\n{}",
+                report.chars().take(2000).collect::<String>(),
+                removed.chars().take(4000).collect::<String>()
+            ),
+        }];
+        let (_, text, _) = self
+            .chat_with_options(&messages, Some(system), 200, Duration::from_secs(600), Some(false))
+            .await
+            .ok()?;
+        parse_rule(&text, removed)
+    }
+
     pub async fn summarize_diff(
         &self,
         stat: &str,
@@ -717,6 +746,14 @@ impl BackupPowerRouter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proposed_rules_must_come_from_removed_code() {
+        let reply = r#"{"forbid": "innerHTML =", "text": "Never assign innerHTML"}"#;
+        assert!(parse_rule(reply, "el.innerHTML = note").is_some());
+        assert!(parse_rule(reply, "el.textContent = note").is_none());
+        assert!(parse_rule("{}", "anything").is_none());
+    }
 
     #[test]
     fn only_harmless_choices_skip_the_human() {

@@ -1,5 +1,6 @@
 //! The merge gate: rules enforced by code, so they hold no matter what a model remembers.
 
+use magi_core::rules::Rule;
 use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
@@ -10,12 +11,23 @@ const LIMIT: Duration = Duration::from_secs(600);
 
 /// Every reason `dir` (an agent's worktree) may not be merged. Empty means it may.
 pub(crate) async fn check(dir: &Path, repo: &Path, patch: &str, test_cmd: Option<&str>) -> Vec<String> {
-    let (mut problems, files) = added_line_rules(patch);
+    // Read from the main repo, so an agent cannot loosen the rules from its own branch.
+    let (rules, broken) = match magi_core::rules::load(repo) {
+        Ok(rules) => (rules.into_iter().filter(|r| r.approved).collect(), None),
+        Err(e) => (Vec::new(), Some(format!("{} cannot be read: {e}", magi_core::rules::FILE))),
+    };
+    let (mut problems, files) = added_line_rules(patch, &rules);
+    problems.extend(broken);
+    if files.iter().any(|f| f == magi_core::rules::FILE) {
+        problems.push(format!("{}: only the human may change the guardrails; undo your edit", magi_core::rules::FILE));
+    }
     for file in &files {
         problems.extend(syntax(dir, file).await);
     }
     // The project's own commands. One already failing on the main branch is not this agent's fault.
-    for cmd in project_commands(dir, &files, test_cmd) {
+    let mut commands = project_commands(dir, &files, test_cmd);
+    commands.extend(rules.iter().filter_map(|r| r.run.clone()));
+    for cmd in commands {
         if let Some(output) = failure(&cmd, dir).await {
             if failure(&cmd, repo).await.is_none() {
                 problems.push(format!("`{cmd}` fails:\n{output}"));
@@ -26,7 +38,7 @@ pub(crate) async fn check(dir: &Path, repo: &Path, patch: &str, test_cmd: Option
 }
 
 /// Looks only at added lines, so old code never blocks new work. Also returns the changed files.
-fn added_line_rules(patch: &str) -> (Vec<String>, Vec<String>) {
+fn added_line_rules(patch: &str, rules: &[Rule]) -> (Vec<String>, Vec<String>) {
     let (mut problems, mut files) = (Vec::new(), Vec::new());
     let mut file = String::new();
     for line in patch.lines() {
@@ -47,6 +59,9 @@ fn added_line_rules(patch: &str) -> (Vec<String>, Vec<String>) {
             };
             if let Some(rule) = rule {
                 problems.push(format!("{file}: {rule}: {code}"));
+            }
+            for custom in rules.iter().filter(|r| file != magi_core::rules::FILE && r.forbid.as_deref().is_some_and(|p| added.contains(p))) {
+                problems.push(format!("{file}: guardrail \"{}\": {code}", custom.text));
             }
         }
     }
@@ -160,5 +175,17 @@ mod tests {
         assert_eq!(problems.len(), 2, "{problems:?}");
         assert!(problems[0].contains("debugger"));
         assert!(problems[1].starts_with("a.html: syntax error"));
+    }
+
+    #[tokio::test]
+    async fn only_approved_project_rules_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let rule = |forbid: &str, approved| Rule { text: forbid.into(), forbid: Some(forbid.into()), run: None, added: "2026-12-30".into(), by: "you".into(), approved };
+        magi_core::rules::save(dir.path(), &[rule("innerHTML", true), rule("eval(", false)]).unwrap();
+        let patch = "+++ b/a.ts\n+x.innerHTML = eval(y)\n+++ b/magi-rules.json\n+[]\n";
+        let problems = check(dir.path(), dir.path(), patch, None).await;
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert!(problems[0].contains("guardrail \"innerHTML\""));
+        assert!(problems[1].contains("only the human"));
     }
 }
