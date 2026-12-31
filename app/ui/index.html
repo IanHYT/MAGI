@@ -184,6 +184,10 @@
     transition: width .12s linear;
   }
 
+  .battery.week { display: none; }
+  .battery.week .cell { height: 7px; border-width: 1px; }
+  .battery.week .tokens { font-size: 10px; opacity: .8; }
+
   .cell i.vram-total-layer,
   .cell i.vram-llm-layer {
     position: absolute;
@@ -2302,6 +2306,7 @@
         <div class="q-name">CLAUDE CODE<small id="claude-sub">0 runs • 0 turns</small></div>
         <div class="q-time" id="t-claude">$0.00<span class="ms"> est</span></div>
         <div class="battery"><div class="cell"><i id="b-claude"></i></div><div class="tokens" id="k-claude">0 / 20 runs</div></div>
+        <div class="battery week" id="wk-claude" title="Weekly limit used"><div class="cell"><i id="b-claude-week"></i></div><div class="tokens" id="k-claude-week"></div></div>
         <div class="q-warn" id="w-claude"></div>
       </div>
 
@@ -2309,6 +2314,7 @@
         <div class="q-name">ANTIGRAVITY<small id="agy-sub">Gemini-only</small></div>
         <div class="q-time" id="t-agy">0<span class="ms"> runs</span></div>
         <div class="battery"><div class="cell"><i id="b-agy"></i></div><div class="tokens" id="k-agy">0 / 20 runs</div></div>
+        <div class="battery week" id="wk-agy" title="Weekly limit used"><div class="cell"><i id="b-agy-week"></i></div><div class="tokens" id="k-agy-week"></div></div>
         <div class="q-warn" id="w-agy"></div>
       </div>
 
@@ -3439,6 +3445,16 @@ function tickClaudeEvaTimer() {
   }
 }
 
+/** The weekly limit sits under the five-hour one, and hides when the CLI reports none. */
+ function renderWeek(agent, pct, color) {
+  $('wk-' + agent).style.display = pct == null ? 'none' : 'flex';
+  if (pct == null) return;
+  const p = Math.max(0, Math.min(100, Number(pct)));
+  $('wk-' + agent).style.setProperty('--c', p > 80 ? '#ff2a1f' : p > 50 ? '#ffd400' : color);
+  $('b-' + agent + '-week').style.width = Math.max(p > 0 ? 4 : 0, p) + '%';
+  $('k-' + agent + '-week').textContent = `7d ${p}%`;
+}
+
 function renderDiagnostics(d) {
   if (!d) return;
   LAST_DIAG = d;
@@ -3518,7 +3534,8 @@ function renderDiagnostics(d) {
       }
       $('row-claude').style.setProperty('--c', sPct > 80 ? '#ff2a1f' : sPct > 50 ? '#ffd400' : '#25f2b4');
       $('b-claude').style.width = Math.max(sPct > 0 ? 4 : 0, sPct).toFixed(1) + '%';
-      $('k-claude').innerHTML = `5h ${sPct}% • 7d ${wPct != null ? wPct + '%' : '?'} <small>click to refresh</small>`;
+      $('k-claude').innerHTML = `5h ${sPct}% <small>click to refresh</small>`;
+      renderWeek('claude', wPct, '#25f2b4');
     } else {
       claudeResetTargetMs = null;
       cPct = Math.min(100, (cRuns / 20) * 100);
@@ -3527,6 +3544,7 @@ function renderDiagnostics(d) {
       $('row-claude').style.setProperty('--c', cPct > 80 ? '#ff2a1f' : cPct > 50 ? '#ffd400' : '#25f2b4');
       $('b-claude').style.width = Math.max(cRuns > 0 ? 5 : 0, cPct).toFixed(1) + '%';
       $('k-claude').innerHTML = `${cRuns} <small>/ 20 session runs</small>`;
+      renderWeek('claude', null);
     }
     worstPct = Math.max(worstPct, cPct);
 
@@ -3549,7 +3567,8 @@ function renderDiagnostics(d) {
       }
       $('row-agy').style.setProperty('--c', sPct > 80 ? '#ff2a1f' : sPct > 50 ? '#ffd400' : '#3caee0');
       $('b-agy').style.width = Math.max(sPct > 0 ? 4 : 0, sPct).toFixed(1) + '%';
-      $('k-agy').innerHTML = `5h ${sPct}% • 7d ${wPct != null ? wPct + '%' : '?'} <small>click to refresh</small>`;
+      $('k-agy').innerHTML = `5h ${sPct}% <small>click to refresh</small>`;
+      renderWeek('agy', wPct, '#3caee0');
     } else {
       agyResetTargetMs = null;
       aPct = Math.min(100, (aRuns / 20) * 100);
@@ -3558,6 +3577,7 @@ function renderDiagnostics(d) {
       $('row-agy').style.setProperty('--c', !u.agy_available ? '#ff8d00' : aPct > 80 ? '#ff2a1f' : aPct > 50 ? '#ffd400' : '#3caee0');
       $('b-agy').style.width = Math.max(aRuns > 0 ? 5 : 0, aPct).toFixed(1) + '%';
       $('k-agy').innerHTML = u.agy_available ? `${aRuns} <small>/ 20 session runs</small>` : '<small>install agy</small>';
+      renderWeek('agy', null);
     }
     worstPct = Math.max(worstPct, aPct);
   }
