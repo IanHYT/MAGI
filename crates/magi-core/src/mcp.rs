@@ -544,7 +544,8 @@ mod tests {
             json!({"task_id": tid, "agent_id": "claude", "branch_name": "agent/claude-1", "summary": "all good"}),
         );
         assert_eq!(done["ok"], true);
-        assert_eq!(done["task"]["status"], "done");
+        assert_eq!(done["task"]["review"], "pending");
+        assert_eq!(done["next"], "you are finished; stop working");
 
         // decide must not be callable over MCP
         let decide_resp = handle_request(

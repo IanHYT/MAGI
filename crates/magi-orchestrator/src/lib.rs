@@ -178,7 +178,7 @@ impl Orchestrator {
     async fn wait_nudge(&self, task_id: i64) -> Result<Nudge, OrchestratorError> {
         loop {
             tokio::time::sleep(Duration::from_millis(500)).await;
-            let running = self.store.get_task(task_id)?.is_some_and(|t| t.status == "in_progress");
+            let running = self.store.get_task(task_id)?.is_some_and(|t| t.status == "in_progress" && !t.in_review());
             if !running {
                 continue;
             }
@@ -226,6 +226,10 @@ impl Orchestrator {
             if let Some(pid) = claimed_task.parent_id {
                 if let Ok(siblings) = self.store.list_tasks(None, Some(pid)) {
                     for sib in siblings.into_iter().rev() {
+                        // Work the user gave up on must not come back through a later merge.
+                        if sib.status == "cancelled" || sib.decision.as_deref() == Some("skip") {
+                            continue;
+                        }
                         let Some(owner) = sib.owner_agent.as_deref() else { continue };
                         if !waits_for_builds(&sib.title, &sib.description, owner) {
                             let cand = sib
@@ -366,8 +370,11 @@ impl Orchestrator {
                 .get_task(task_id)?
                 .ok_or_else(|| OrchestratorError::Message(format!("task #{task_id} not found")))?;
 
+            // From here only the checks and the merge are left.
+            let working = task.status == "in_progress" && !task.in_review();
+
             // Running out of Gemini says nothing about Claude, so hand the task over instead of locking both.
-            if !res.ok && agent == "antigravity" && task.status == "in_progress" && hit_limit(&res) && self.runners.contains_key("claude") {
+            if !res.ok && agent == "antigravity" && working && hit_limit(&res) && self.runners.contains_key("claude") {
                 self.store.release_task(task_id)?;
                 return Err(OrchestratorError::AntigravityOut);
             }
@@ -380,7 +387,7 @@ impl Orchestrator {
                         "ROUTING TO BACKUP POWER: {agent} hit quota/rate limit — switched to low_power mode"
                     ),
                 );
-                if task.status == "in_progress" {
+                if working {
                     self.store.block_task(
                         task_id,
                         agent,
@@ -392,14 +399,14 @@ impl Orchestrator {
             }
 
             // The user can answer while the agent is still running; resume with that answer.
-            if task.status == "in_progress" {
+            if working {
                 if let Some(decision) = task.decision.clone() {
                     prompt = resume_prompt(&decision, task.decision_note.as_deref());
                     continue;
                 }
             }
 
-            if task.status == "in_progress" {
+            if working {
                 let why = if res.timed_out {
                     "timed out".to_string()
                 } else {
@@ -416,7 +423,7 @@ impl Orchestrator {
                 })?;
             }
 
-            if task.status == "done" || task.status == "cancelled" {
+            if task.in_review() || task.status == "done" || task.status == "cancelled" {
                 finished_loop = true;
                 break;
             }
@@ -464,10 +471,43 @@ impl Orchestrator {
             }
             return Ok(task);
         }
-        if task.status == "done" && task.branch_name.as_deref().is_some_and(|b| !b.is_empty()) && self.setting_on("strict_gate")? {
+        if !task.in_review() {
+            (self.say)(
+                "warn",
+                &format!(
+                    "task #{task_id} ended as {}; worktree kept at {}",
+                    task.status,
+                    wt.path.display()
+                ),
+            );
+            return Ok(task);
+        }
+        let settled = self.check_and_merge(&task, agent, runner.as_ref(), &wt, &cfg, &on_event, session).await;
+        if let Err(e) = &settled {
+            // Nothing else would ever end this review. Does nothing if the merge was already recorded.
+            let branch = task.branch_name.as_deref().unwrap_or("");
+            self.store.settle_review(task_id, "failed", &format!("The checks stopped with an error: {e}\nBranch {branch} kept, not merged."))?;
+        }
+        settled
+    }
+
+    /// Takes work an agent finished through the checks, the merge question and the merge, and records how it ended.
+    #[allow(clippy::too_many_arguments)]
+    async fn check_and_merge(
+        &self,
+        task: &Task,
+        agent: &str,
+        runner: &dyn Runner,
+        wt: &magi_git::Worktree,
+        cfg: &Path,
+        on_event: &OnEvent,
+        mut session: Option<String>,
+    ) -> Result<Task, OrchestratorError> {
+        let task_id = task.id;
+        let branch = task.branch_name.as_deref().unwrap_or("");
+        if self.setting_on("strict_gate")? {
             for attempt in 0..=GATE_FIXES {
-                let branch = task.branch_name.as_deref().unwrap_or("");
-                let _ = self.wt.commit_if_dirty(&wt, &format!("chore(magi): auto-commit task #{task_id} ({agent})")).await;
+                let _ = self.wt.commit_if_dirty(wt, &format!("chore(magi): auto-commit task #{task_id} ({agent})")).await;
                 let (_, patch) = self.wt.diff(branch, "HEAD").await?;
                 (self.say)("info", &format!("review: {}", task.summary.as_deref().unwrap_or("")));
                 let ran = |cmd: &str, ok: bool| (self.say)(if ok { "info" } else { "err" }, &format!("tests ({cmd}) exit {}", u8::from(!ok)));
@@ -478,38 +518,26 @@ impl Orchestrator {
                 let report = problems.join("\n\n");
                 (self.say)("err", &format!("task #{task_id} failed the merge checks:\n{report}"));
                 if attempt == GATE_FIXES {
-                    let task = self.store.fail_checks(task_id, &report)?;
+                    let reason = format!("The merge checks failed. Branch {branch} kept, not merged.\n{report}");
+                    let task = self.store.settle_review(task_id, "failed", &reason)?;
                     (self.say)("err", &format!("not merged. Branch {branch} kept."));
                     return Ok(task);
                 }
                 (self.say)("warn", &format!("fix attempt {} of {GATE_FIXES}: checks failed, sent back to the agent", attempt + 1));
                 let fix = format!("The merge was refused. Fix every problem below without weakening or skipping any test, then commit.\n\n{report}");
-                let res = runner.run(&fix, &wt.path, &cfg, Arc::clone(&on_event), session.as_deref(), self.timeout).await?;
+                let res = runner.run(&fix, &wt.path, cfg, Arc::clone(on_event), session.as_deref(), self.timeout).await?;
                 session = res.session_id.clone().or(session);
             }
         }
-        if task.status == "done" && task.branch_name.as_deref().is_some_and(|b| !b.is_empty()) {
-            // The fix has to be read before the merge removes its branch.
-            let summary = format!("{} {}", task.title, task.summary.as_deref().unwrap_or(""));
-            let fixed_a_bug = ["fix", "bug"].iter().any(|w| summary.to_lowercase().contains(w));
-            let patch = match task.branch_name.as_deref() {
-                Some(branch) if fixed_a_bug => self.wt.diff(branch, "HEAD").await?.1,
-                _ => String::new(),
-            };
-            self.review_and_merge(&task, agent).await?;
+        // The fix has to be read before the merge removes its branch.
+        let summary = format!("{} {}", task.title, task.summary.as_deref().unwrap_or(""));
+        let fixed_a_bug = ["fix", "bug"].iter().any(|w| summary.to_lowercase().contains(w));
+        let patch = if fixed_a_bug { self.wt.diff(branch, "HEAD").await?.1 } else { String::new() };
+        let settled = self.review_and_merge(task, agent).await?;
+        if settled.status == "done" {
             self.propose_rule(&summary, &patch).await?;
-        } else {
-            (self.say)(
-                "warn",
-                &format!(
-                    "task #{task_id} ended as {}; worktree kept at {}",
-                    task.status,
-                    wt.path.display()
-                ),
-            );
         }
-
-        Ok(task)
+        Ok(settled)
     }
 
     pub async fn plan_goal(
@@ -644,7 +672,7 @@ impl Orchestrator {
         }
     }
 
-    async fn review_and_merge(&self, task: &Task, agent: &str) -> Result<(), OrchestratorError> {
+    async fn review_and_merge(&self, task: &Task, agent: &str) -> Result<Task, OrchestratorError> {
         let branch = task.branch_name.as_deref().unwrap_or("");
         let (dirname, _) = WorktreeManager::name(agent, task.id);
         let wt_dir = self.wt.root.join(&dirname);
@@ -669,13 +697,14 @@ impl Orchestrator {
 
         if patch.trim().is_empty() {
             (self.say)("warn", "branch has no changes; nothing to merge");
-            return Ok(());
+            return Ok(self.store.settle_review(task.id, "empty", "")?);
         }
 
         let answer = (self.ask)(format!("merge {branch} into the current branch? [y/N] > ")).await;
         if answer.trim().to_lowercase() != "y" {
             (self.say)("warn", &format!("not merged. Branch {branch} kept."));
-            return Ok(());
+            let reason = format!("The merge was declined. Branch {branch} kept, not merged.");
+            return Ok(self.store.settle_review(task.id, "declined", &reason)?);
         }
 
         // Auto mode can finish two tasks at once; git allows one merge in a repo at a time.
@@ -683,18 +712,19 @@ impl Orchestrator {
         let _one_at_a_time = MERGING.lock().await;
         let (ok, out) = self.wt.merge(branch).await?;
         if ok {
+            // Recorded before the cleanup: whatever happens to the worktree, the work is in.
+            let settled = self.store.settle_review(task.id, "merged", "")?;
             self.wt.remove(agent, task.id, true).await?;
             (self.say)("info", &format!("merged and cleaned up {branch}"));
-        } else {
-            (self.say)(
-                "err",
-                &format!(
-                    "merge conflict, aborted cleanly. Branch kept.\n{}",
-                    tail_chars(&out, 500)
-                ),
-            );
+            return Ok(settled);
         }
-        Ok(())
+        let out = tail_chars(&out, 500);
+        (self.say)("err", &format!("merge conflict, aborted cleanly. Branch kept.\n{out}"));
+        let reason = format!(
+            "Merging {branch} failed and was undone. Branch kept, not merged. For a conflict, merge the branch the main \
+             checkout is on (`git worktree list` shows it) into this one and resolve it.\n{out}"
+        );
+        Ok(self.store.settle_review(task.id, "conflict", &reason)?)
     }
 }
 
@@ -991,11 +1021,94 @@ mod tests {
 
         let final_task = orch.run_task(task_id, agent).await.unwrap();
         assert_eq!(final_task.status, "done");
+        assert_eq!(final_task.review.as_deref(), Some("merged"));
         assert!(repo.join("feature.py").exists(), "feature.py should be merged into main");
         assert!(
             orch.worktree_manager().list().await.unwrap().is_empty(),
             "worktree should be cleaned up after merge"
         );
+    }
+
+    /// A goal with one building step whose agent writes `README.md` and finishes. Each answer is for one merge question.
+    /// `first` runs in the first round, before the agent finishes.
+    fn goal_with_one_step<F>(answers: Vec<&str>, first: F) -> (TempDir, PathBuf, Orchestrator, i64, i64)
+    where
+        F: Fn(&Path) + Send + Sync + 'static,
+    {
+        let dir = TempDir::new().unwrap();
+        let repo = init_repo(dir.path());
+        let db_path = repo.join(".harness").join("harness.db");
+        std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        let store = Store::open(&db_path).unwrap();
+        store.init().unwrap();
+        store.set_meta("auto_codegraph", "false").unwrap();
+        let goal = store.create_task("goal", "", None).unwrap()["task"]["id"].as_i64().unwrap();
+        let step = store.create_task("Write the readme", "", Some(goal)).unwrap()["task"]["id"].as_i64().unwrap();
+
+        let agent_repo = repo.clone();
+        let fake = Arc::new(FakeRunner::new("claude", move |round, prompt, cwd, _, _| {
+            if round == 0 {
+                std::fs::write(cwd.join("README.md"), "from the agent\n").unwrap();
+                git(cwd, &["commit", "-am", "readme"]);
+                first(&agent_repo);
+            } else {
+                // The retry is told why, and finds its earlier work.
+                assert!(prompt.contains("not merged"), "reason missing: {prompt}");
+                assert_eq!(std::fs::read_to_string(cwd.join("README.md")).unwrap().trim(), "from the agent");
+                git(cwd, &["merge", "-X", "ours", "-m", "resolve", "main"]);
+            }
+            let (_, branch) = WorktreeManager::name("claude", step);
+            assert_eq!(store.mark_done(step, "claude", &branch, "wrote it").unwrap()["ok"], true);
+            assert_eq!(store.get_task(goal).unwrap().unwrap().status, "open", "goal done before the merge");
+            Ok(RunResult { ok: true, ..Default::default() })
+        }));
+        let mut runners: HashMap<String, Arc<dyn Runner>> = HashMap::new();
+        runners.insert("claude".to_string(), fake);
+        let (say, _logs) = make_say_capture();
+        let orch = Orchestrator::new(
+            repo.clone(),
+            db_path,
+            PathBuf::from("magi-mcp"),
+            runners,
+            say,
+            make_ask_answers(answers),
+            Duration::from_secs(60),
+            None,
+        )
+        .unwrap();
+        (dir, repo, orch, goal, step)
+    }
+
+    /// The refused step is blocked with its goal open, and a retry merges it and finishes both.
+    async fn refused_then_retried(orch: &Orchestrator, repo: &Path, goal: i64, step: i64, review: &str) {
+        let status = |id| orch.store().get_task(id).unwrap().unwrap().status;
+        let refused = orch.run_task(step, "claude").await.unwrap();
+        assert_eq!((refused.status.as_str(), refused.review.as_deref()), ("blocked", Some(review)));
+        assert!(refused.pending_question.unwrap().contains("agent/claude-"), "branch missing from the reason");
+        assert_eq!(status(goal), "open");
+
+        orch.store().decide(step, "retry", None).unwrap();
+        let merged = orch.run_task(step, "claude").await.unwrap();
+        assert_eq!((merged.status.as_str(), merged.review.as_deref()), ("done", Some("merged")));
+        assert_eq!(status(goal), "done");
+        assert_eq!(std::fs::read_to_string(repo.join("README.md")).unwrap().trim(), "from the agent");
+    }
+
+    #[tokio::test]
+    async fn a_merge_conflict_blocks_the_step_until_a_retry_merges() {
+        let (_dir, repo, orch, goal, step) = goal_with_one_step(vec!["y", "y"], |repo| {
+            std::fs::write(repo.join("README.md"), "from someone else\n").unwrap();
+            git(repo, &["commit", "-am", "other"]);
+        });
+        refused_then_retried(&orch, &repo, goal, step, "conflict").await;
+    }
+
+    #[tokio::test]
+    async fn a_declined_merge_blocks_the_step_until_a_retry_merges() {
+        let (_dir, repo, orch, goal, step) = goal_with_one_step(vec!["n", "y"], |_| {});
+        // The merge question follows even with the checks switched off.
+        orch.store().set_meta("strict_gate", "false").unwrap();
+        refused_then_retried(&orch, &repo, goal, step, "declined").await;
     }
 
     #[tokio::test]

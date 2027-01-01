@@ -198,7 +198,7 @@ pub fn auto_prod(store: &Store) -> bool {
 fn nudge(store: &Store, running: bool, task_id: i64, note: &str, auto: bool) -> Result<(), String> {
     let fail = |e: magi_core::CoreError| e.to_string();
     let task = store.get_task(task_id).map_err(fail)?.ok_or("no such task")?;
-    if !running || task.status != "in_progress" {
+    if !running || task.status != "in_progress" || task.in_review() {
         return Err("that agent is not running".into());
     }
     if store.get_power_mode().map_err(fail)? == "low_power" {
@@ -266,6 +266,10 @@ pub async fn settle_proposal(
             if matches!(task.status.as_str(), "done" | "cancelled") {
                 return Err(format!("task is already {}", task.status));
             }
+            // Stopping here could cut a merge in half.
+            if task.in_review() && is_running(&state, task_id) {
+                return Err("its work is being checked and merged, answer that first".into());
+            }
             let agent = p.agent.or(task.owner_agent).unwrap_or_else(|| "claude".to_string());
             let handle = state.running_tasks.lock().ok().and_then(|mut g| g.remove(&task_id));
             if let Some(handle) = handle {
@@ -332,6 +336,8 @@ mod tests {
         nudge(&store, true, sub, "x", true).unwrap();
         assert!(nudge(&store, true, sub, "x", true).is_err(), "second automatic prod");
         nudge(&store, true, sub, "x", false).unwrap();
+        store.mark_done(sub, "claude", "agent/claude-2", "x").unwrap();
+        assert!(nudge(&store, true, sub, "x", false).is_err(), "the agent has finished");
         store.delete_task_tree(goal).unwrap();
         assert!(proposals(&store).is_empty());
         let _ = std::fs::remove_dir_all(&dir);

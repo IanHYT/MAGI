@@ -146,8 +146,19 @@ pub struct Task {
     pub decision_note: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+    /// 'pending' from the agent finishing until MAGI has checked and merged the work, then how that ended:
+    /// 'merged' or 'empty' when the task is done, 'failed', 'conflict' or 'declined' when it was not merged.
+    #[serde(default)]
+    pub review: Option<String>,
     /// The steps this task goes through, in order. The tree draws these and nothing else.
     pub stages: Vec<String>,
+}
+
+impl Task {
+    /// The agent has finished, but the work is not checked and merged yet.
+    pub fn in_review(&self) -> bool {
+        self.status == "in_progress" && self.review.as_deref() == Some("pending")
+    }
 }
 
 /// Scouts only look, so there is nothing of theirs to review, test or merge.
@@ -248,7 +259,17 @@ impl Store {
         let conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
         conn.execute_batch("PRAGMA busy_timeout=30000; PRAGMA journal_mode=WAL;")?;
         conn.execute_batch(SCHEMA)?;
-        Ok(())
+        drop(conn);
+        // Databases from before reviews were recorded lack this column. The app and its agents'
+        // servers can open one at the same moment, so the check and the change share a transaction.
+        self.tx(|conn| {
+            let known: i64 =
+                conn.query_row("SELECT COUNT(*) FROM pragma_table_info('tasks') WHERE name='review'", [], |r| r.get(0))?;
+            if known == 0 {
+                conn.execute_batch("ALTER TABLE tasks ADD COLUMN review TEXT;")?;
+            }
+            Ok(())
+        })
     }
 
     fn tx<F, T>(&self, f: F) -> Result<T, CoreError>
@@ -438,7 +459,7 @@ impl Store {
             conn.execute(
                 &format!(
                     "UPDATE tasks SET status='open', owner_agent=NULL, pending_question=NULL, pending_options=NULL,
-                     decision=NULL, decision_note=NULL, updated_at={NOW_SQL}
+                     decision=NULL, decision_note=NULL, review=NULL, updated_at={NOW_SQL}
                      WHERE id=?1 AND status NOT IN ('done','cancelled')"
                 ),
                 params![task_id],
@@ -528,7 +549,7 @@ impl Store {
         self.tx(|conn| {
             let sql = format!(
                 "UPDATE tasks SET status='in_progress', owner_agent=?1, updated_at={NOW_SQL} \
-                 WHERE id=?2 AND (status='open' OR (status='in_progress' AND owner_agent=?1))"
+                 WHERE id=?2 AND (status='open' OR (status='in_progress' AND owner_agent=?1 AND review IS NOT 'pending'))"
             );
             let changed = conn.execute(&sql, params![agent_id, task_id])?;
             let Some(task) = fetch_task(conn, task_id)? else {
@@ -567,6 +588,9 @@ impl Store {
                     "ok": false,
                     "error": format!("task is {}; only the owner can post while in_progress", task.status)
                 }));
+            }
+            if task.in_review() {
+                return Ok(json!({"ok": false, "error": "you already finished this task; stop working"}));
             }
             let run = fetch_running_run(conn, task_id, agent_id)?;
             if let Some(ref r) = run {
@@ -624,7 +648,7 @@ impl Store {
             let sql = format!(
                 "UPDATE tasks SET status='needs_input', pending_question=?1, pending_options=?2, \
                  decision=NULL, decision_note=NULL, updated_at={NOW_SQL} \
-                 WHERE id=?3 AND owner_agent=?4 AND status='in_progress'"
+                 WHERE id=?3 AND owner_agent=?4 AND status='in_progress' AND review IS NOT 'pending'"
             );
             let changed = conn.execute(&sql, params![question, opts_json, task_id, agent_id])?;
             if changed == 0 {
@@ -648,7 +672,7 @@ impl Store {
     /// Hands a task back unowned, so a different agent can claim it.
     pub fn release_task(&self, task_id: i64) -> Result<(), CoreError> {
         self.tx(|conn| {
-            conn.execute("UPDATE tasks SET status='open', owner_agent=NULL WHERE id=?1 AND status='in_progress'", [task_id])?;
+            conn.execute("UPDATE tasks SET status='open', owner_agent=NULL, review=NULL WHERE id=?1 AND status='in_progress'", [task_id])?;
             Ok(())
         })
     }
@@ -664,7 +688,8 @@ impl Store {
             match task {
                 Some(t)
                     if t.owner_agent.as_deref() == Some(agent_id)
-                        && t.status == "in_progress" => {}
+                        && t.status == "in_progress"
+                        && !t.in_review() => {}
                 _ => {
                     return Ok(json!({
                         "ok": false,
@@ -682,13 +707,21 @@ impl Store {
         self.tx(|conn| Ok(conn.query_row("SELECT date('now','localtime')", [], |row| row.get(0))?))
     }
 
-    /// Takes back "done" from work the merge gate refused, so it shows as stuck with the reason.
-    pub fn fail_checks(&self, task_id: i64, report: &str) -> Result<Task, CoreError> {
+    /// Ends the review that `mark_done` started. 'merged' and 'empty' finish the task, and with it maybe its goal.
+    /// Any other outcome shows it as stuck with the reason. Does nothing once the review is settled.
+    pub fn settle_review(&self, task_id: i64, outcome: &str, reason: &str) -> Result<Task, CoreError> {
         self.tx(|conn| {
-            conn.execute(
-                &format!("UPDATE tasks SET status='blocked', pending_question=?1, updated_at={NOW_SQL} WHERE id=?2"),
-                params![report, task_id],
-            )?;
+            if fetch_task(conn, task_id)?.is_some_and(|t| t.in_review()) {
+                conn.execute("UPDATE tasks SET review=?1 WHERE id=?2", params![outcome, task_id])?;
+                if matches!(outcome, "merged" | "empty") {
+                    conn.execute(
+                        &format!("UPDATE tasks SET status='done', updated_at={NOW_SQL} WHERE id=?1"),
+                        params![task_id],
+                    )?;
+                } else {
+                    set_blocked_tx(conn, task_id, reason, "system")?;
+                }
+            }
             fetch_task(conn, task_id)?.ok_or(CoreError::Sqlite(rusqlite::Error::QueryReturnedNoRows))
         })
     }
@@ -732,18 +765,20 @@ impl Store {
                     "error": format!("task is {}; valid decisions: {:?}", task.status, valid)
                 }));
             };
-            let summary = if decision == "skip" {
-                Some("skipped by user".to_string())
-            } else {
-                task.summary.clone()
+            let summary = match (decision, &task.review, &task.branch_name) {
+                ("skip", Some(_), Some(branch)) => Some(format!("skipped by user; {branch} is not merged")),
+                ("skip", ..) => Some("skipped by user".to_string()),
+                _ => task.summary.clone(),
             };
+            // A retry starts over; a skipped or aborted task keeps how its review ended.
+            let review = task.review.clone().filter(|_| new_status != "in_progress");
             let upd_sql = format!(
-                "UPDATE tasks SET status=?1, decision=?2, decision_note=?3, summary=?4, \
-                 pending_question=NULL, pending_options=NULL, updated_at={NOW_SQL} WHERE id=?5"
+                "UPDATE tasks SET status=?1, decision=?2, decision_note=?3, summary=?4, review=?5, \
+                 pending_question=NULL, pending_options=NULL, updated_at={NOW_SQL} WHERE id=?6"
             );
             conn.execute(
                 &upd_sql,
-                params![new_status, decision, note, summary, task_id],
+                params![new_status, decision, note, summary, review, task_id],
             )?;
             if decision == "retry" {
                 conn.execute(
@@ -758,12 +793,16 @@ impl Store {
                 conn.execute(&end_sql, params![new_status, task_id])?;
             }
             if let Some(ref owner) = task.owner_agent {
-                let body = match note {
+                let mut body = match note {
                     Some(n) if !n.is_empty() => {
                         format!("DECISION on task {task_id}: {decision}. Note: {n}")
                     }
                     _ => format!("DECISION on task {task_id}: {decision}"),
                 };
+                // The retry runs in the same worktree, so it has to know why the work was refused.
+                if let (Some(_), Some(why), "in_progress") = (&task.review, &task.pending_question, new_status) {
+                    body.push_str(&format!("\nYour earlier work is still here but was not merged: {why}"));
+                }
                 conn.execute(
                     "INSERT INTO messages(from_agent, to_agent, task_id, body) VALUES (?1,?2,?3,?4)",
                     params![USER, owner, task_id, body],
@@ -883,6 +922,8 @@ impl Store {
         })
     }
 
+    /// The agent says it is finished. Work on a branch is not done until MAGI has checked and merged it
+    /// (see `settle_review`), so its goal stays open and the steps after it wait.
     pub fn mark_done(
         &self,
         task_id: i64,
@@ -891,6 +932,11 @@ impl Store {
         summary: &str,
     ) -> Result<Value, CoreError> {
         self.tx(|conn| {
+            let task = fetch_task(conn, task_id)?;
+            // Agents sent back to fix a failed check finish again; the review is already running.
+            if let Some(t) = task.as_ref().filter(|t| t.in_review() && t.owner_agent.as_deref() == Some(agent_id)) {
+                return Ok(finished_reply(t));
+            }
             let unfinished: i64 = conn.query_row(
                 "SELECT COUNT(*) FROM tasks WHERE parent_id=?1 AND status NOT IN ('done','cancelled')",
                 params![task_id],
@@ -899,11 +945,13 @@ impl Store {
             if unfinished > 0 {
                 return Ok(json!({"ok": false, "error": "subtasks are still unfinished"}));
             }
+            let merges = task.is_some_and(|t| t.stages.iter().any(|s| s == "MERGE")) && !branch_name.trim().is_empty();
+            let (status, review) = if merges { ("in_progress", Some("pending")) } else { ("done", None) };
             let upd_sql = format!(
-                "UPDATE tasks SET status='done', branch_name=?1, summary=?2, updated_at={NOW_SQL} \
-                 WHERE id=?3 AND owner_agent=?4 AND status='in_progress'"
+                "UPDATE tasks SET status=?1, review=?2, branch_name=?3, summary=?4, updated_at={NOW_SQL} \
+                 WHERE id=?5 AND owner_agent=?6 AND status='in_progress'"
             );
-            let changed = conn.execute(&upd_sql, params![branch_name, summary, task_id, agent_id])?;
+            let changed = conn.execute(&upd_sql, params![status, review, branch_name, summary, task_id, agent_id])?;
             if changed == 0 {
                 return Ok(json!({
                     "ok": false,
@@ -915,10 +963,15 @@ impl Store {
                  WHERE task_id=?1 AND agent_id=?2 AND status='running'"
             );
             conn.execute(&end_sql, params![task_id, agent_id])?;
-            let task = fetch_task(conn, task_id)?;
-            Ok(json!({"ok": true, "task": task, "needs_review": true}))
+            let task = fetch_task(conn, task_id)?.ok_or(CoreError::Sqlite(rusqlite::Error::QueryReturnedNoRows))?;
+            Ok(finished_reply(&task))
         })
     }
+}
+
+/// Says plainly that the agent is finished: a task in review still reads 'in_progress'.
+fn finished_reply(task: &Task) -> Value {
+    json!({"ok": true, "task": task, "needs_review": true, "next": "you are finished; stop working"})
 }
 
 fn fetch_task(conn: &Connection, task_id: i64) -> Result<Option<Task>, CoreError> {
@@ -980,6 +1033,7 @@ fn row_to_task(row: &Row<'_>) -> rusqlite::Result<Task> {
         decision_note: row.get("decision_note")?,
         created_at: row.get("created_at")?,
         updated_at: row.get("updated_at")?,
+        review: row.get("review")?,
         stages: stages_for(&row.get::<_, String>("title")?),
     })
 }
@@ -1139,7 +1193,18 @@ mod tests {
             .expect("good mark_done");
         assert_eq!(good["ok"], true);
         assert_eq!(good["needs_review"], true);
-        assert_eq!(good["task"]["status"], "done");
+        assert_eq!(good["task"]["status"], "in_progress", "not done before it is merged");
+        assert_eq!(good["task"]["review"], "pending");
+
+        // A finished agent cannot start the task again, and finishing twice is harmless.
+        assert_eq!(store.claim_task(tid, "claude").unwrap()["ok"], false);
+        assert_eq!(store.post_update(tid, "claude", "more", None).unwrap()["ok"], false);
+        assert_eq!(store.request_input(tid, "claude", "sure?", None).unwrap()["ok"], false);
+        assert_eq!(store.block_task(tid, "claude", "oops").unwrap()["ok"], false);
+        assert_eq!(store.mark_done(tid, "claude", "", "again").unwrap()["ok"], true);
+        let task = store.get_task(tid).unwrap().unwrap();
+        assert!(task.in_review());
+        assert_eq!(task.branch_name.as_deref(), Some("agent/claude-1"));
 
         let dup = store
             .claim_task(tid, "antigravity")
@@ -1202,7 +1267,14 @@ mod tests {
             store.mark_done(g1_id, "local", "b", "x").unwrap()["ok"],
             true
         );
+        assert_eq!(
+            store.mark_done(k0, "claude", "b", "x").unwrap()["ok"],
+            false,
+            "finished before its child was merged"
+        );
+        store.settle_review(g1_id, "merged", "").unwrap();
         assert_eq!(store.mark_done(k0, "claude", "b", "x").unwrap()["ok"], true);
+        store.settle_review(k0, "merged", "").unwrap();
         assert_eq!(
             store
                 .mark_done(root_id, "claude", "agent/claude-1", "x")
@@ -1401,10 +1473,81 @@ mod tests {
         store.claim_task(a, "claude").unwrap();
         assert_eq!(status(), "open");
         store.mark_done(a, "claude", "b", "x").unwrap();
+        store.settle_review(a, "merged", "").unwrap();
         assert_eq!(status(), "open", "one subtask still unfinished");
         store.claim_task(b, "antigravity").unwrap();
         store.mark_done(b, "antigravity", "b", "x").unwrap();
+        assert_eq!(status(), "open", "the last subtask is not merged yet");
+        store.settle_review(b, "merged", "").unwrap();
         assert_eq!(status(), "done");
+    }
+
+    #[test]
+    fn refused_work_blocks_the_task_until_a_retry_is_merged() {
+        let (_dir, store) = test_store(Limits::default());
+        let new = |title: &str, parent| store.create_task(title, "", parent).unwrap()["task"]["id"].as_i64().unwrap();
+        let goal = new("goal", None);
+        let task = new("a", Some(goal));
+        let status = |id| store.get_task(id).unwrap().unwrap().status;
+        store.claim_task(task, "claude").unwrap();
+        store.mark_done(task, "claude", "agent/claude-2", "x").unwrap();
+
+        let refused = store.settle_review(task, "conflict", "conflict in app.js").unwrap();
+        assert_eq!((refused.status.as_str(), refused.review.as_deref()), ("blocked", Some("conflict")));
+        assert_eq!(refused.pending_question.as_deref(), Some("conflict in app.js"));
+        assert_eq!(refused.branch_name.as_deref(), Some("agent/claude-2"));
+        assert_eq!(status(goal), "open");
+        // Settled once: a late second answer changes nothing.
+        assert_eq!(store.settle_review(task, "merged", "").unwrap().status, "blocked");
+
+        let retried = store.decide(task, "retry", None).unwrap();
+        assert!(retried["task"]["review"].is_null());
+        let notes = store.take_user_notes("claude", task).unwrap();
+        assert!(notes[0].contains("conflict in app.js"), "{notes:?}");
+        store.claim_task(task, "claude").unwrap();
+        store.mark_done(task, "claude", "agent/claude-2", "x").unwrap();
+        store.settle_review(task, "merged", "").unwrap();
+        assert_eq!((status(task), status(goal)), ("done".into(), "done".into()));
+    }
+
+    #[test]
+    fn skipping_refused_work_says_it_is_not_merged() {
+        let (_dir, store) = test_store(Limits::default());
+        let id = store.create_task("a", "", None).unwrap()["task"]["id"].as_i64().unwrap();
+        store.claim_task(id, "claude").unwrap();
+        store.mark_done(id, "claude", "agent/claude-1", "x").unwrap();
+        store.settle_review(id, "declined", "no").unwrap();
+        let skipped = store.decide(id, "skip", None).unwrap();
+        assert_eq!(skipped["task"]["status"], "done");
+        assert_eq!(skipped["task"]["review"], "declined");
+        assert_eq!(skipped["task"]["summary"], "skipped by user; agent/claude-1 is not merged");
+    }
+
+    #[test]
+    fn reopening_forgets_the_review() {
+        let (_dir, store) = test_store(Limits::default());
+        let id = store.create_task("a", "", None).unwrap()["task"]["id"].as_i64().unwrap();
+        store.claim_task(id, "claude").unwrap();
+        store.mark_done(id, "claude", "agent/claude-1", "x").unwrap();
+        store.reopen(id).unwrap();
+        assert_eq!(store.get_task(id).unwrap().unwrap().review, None);
+        assert_eq!(store.claim_task(id, "antigravity").unwrap()["ok"], true);
+    }
+
+    #[test]
+    fn a_database_from_before_reviews_opens_with_its_tasks() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("old.db");
+        let old = Connection::open(&path).unwrap();
+        old.execute_batch(SCHEMA).unwrap();
+        old.execute("INSERT INTO tasks(title, status) VALUES ('old work', 'done')", []).unwrap();
+        drop(old);
+
+        let store = Store::open(&path).unwrap();
+        store.init().unwrap();
+        store.init().unwrap();
+        let task = store.get_task(1).unwrap().unwrap();
+        assert_eq!((task.status.as_str(), task.review), ("done", None));
     }
 
     #[test]
@@ -1414,7 +1557,8 @@ mod tests {
         let scout = store.create_task("Scout: look", "", Some(goal)).unwrap()["task"]["id"].as_i64().unwrap();
         let status = || store.list_tasks(None, None).unwrap().into_iter().find(|t| t.id == goal).unwrap().status;
         store.claim_task(scout, "claude").unwrap();
-        store.mark_done(scout, "claude", "b", "found it").unwrap();
+        let done = store.mark_done(scout, "claude", "b", "found it").unwrap();
+        assert_eq!(done["task"]["status"], "done", "a scout has nothing to merge");
         assert_eq!(status(), "open");
         store.close_goal(goal).unwrap();
         assert_eq!(status(), "done");

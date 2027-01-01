@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use magi_core::skills::{self, Turn};
-use magi_core::db::{Store, USER};
+use magi_core::db::{Store, Task, USER};
 use magi_git::WorktreeManager;
 use magi_orchestrator::{AskFn, Orchestrator, SayFn};
 use magi_runners::{
@@ -966,34 +966,6 @@ fn spawn_agent_task(
                             }
                         }
                     }
-                    // Start the steps that check the work once every step that builds it is done.
-                    if !magi_runners::waits_for_builds(&task.title, &task.description, &agent_bg) {
-                        if let Some(pid) = task.parent_id {
-                            if let Ok(siblings) = store.list_tasks(None, Some(pid)) {
-                                let waits = |s: &magi_core::db::Task| magi_runners::waits_for_builds(&s.title, &s.description, "");
-                                if siblings.iter().all(|s| waits(s) || s.status == "done") {
-                                    for sib in &siblings {
-                                        if sib.status == "open" && waits(sib) {
-                                            let (agent, strength) = planned_runner(&sib.description);
-                                            let _ = spawn_agent_task(
-                                                app_bg.clone(),
-                                                repo.clone(),
-                                                db_path_bg.clone(),
-                                                store.clone(),
-                                                Arc::clone(&pending_ask_bg),
-                                                Arc::clone(&running_cleanup),
-                                                Arc::clone(&graph_busy),
-                                                Arc::clone(&usage),
-                                                sib.id,
-                                                &agent,
-                                                &strength,
-                                            );
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
                 }
             }
             Err(magi_orchestrator::OrchestratorError::AntigravityOut) => reroute = true,
@@ -1023,8 +995,8 @@ fn spawn_agent_task(
             g.remove(&task_id);
         }
         emit_state(&app_bg, &repo, &store, &usage);
-        if let Some(goal_id) = store.get_task(task_id).ok().flatten().and_then(|t| t.parent_id) {
-            offer_launch(&app_bg, &repo, &store, goal_id);
+        if let Some(task) = store.get_task(task_id).ok().flatten() {
+            step_ended(&app_bg, &repo, &db_path_bg, &store, &task);
         }
         // After the cleanup above, or it would forget the new run's handle.
         if reroute {
@@ -1261,9 +1233,9 @@ async fn decide_task(
 
     // If the orchestrator is already waiting on this decision, only hand it the answer:
     // it records the decision itself, and recording it twice fails the task.
-    let awaiting = store
-        .get_task(task_id)
-        .map_err(|e| e.to_string())?
+    let before = store.get_task(task_id).map_err(|e| e.to_string())?;
+    let awaiting = before
+        .as_ref()
         .is_some_and(|t| t.status == "needs_input" || t.status == "blocked");
     if awaiting {
         if let Some(tx) = state.pending_ask.lock().await.remove(&task_id) {
@@ -1279,6 +1251,18 @@ async fn decide_task(
     let res = store
         .decide(task_id, &decision, note.as_deref())
         .map_err(|e| e.to_string())?;
+
+    // Skipping refused work finishes the step, but the work itself never went in.
+    if decision == "skip" && res["ok"] == true {
+        if let Some(branch) = before.as_ref().filter(|t| t.review.is_some()).and_then(|t| t.branch_name.as_deref()) {
+            let msg = format!("not merged. Branch {branch} kept. Skipped by you, so its work is not in the project.");
+            let _ = store.log_event(task_id, "warn", &msg);
+            let _ = app.emit(
+                "magi://log",
+                json!({ "level": "warn", "lvl": "warn", "agent": "MAGI", "task_id": task_id, "title": format!("#{task_id}"), "msg": msg }),
+            );
+        }
+    }
 
     if res.get("ok").and_then(|v| v.as_bool()) == Some(true)
         && res.pointer("/task/status").and_then(|v| v.as_str()) == Some("in_progress")
@@ -1299,7 +1283,7 @@ async fn decide_task(
             let _ = spawn_agent_task(
                 app.clone(),
                 repo.clone(),
-                db_path,
+                db_path.clone(),
                 store.clone(),
                 Arc::clone(&state.pending_ask),
                 Arc::clone(&state.running_tasks),
@@ -1310,6 +1294,10 @@ async fn decide_task(
                 &strength,
             );
         }
+    }
+    // Skipped or aborted with no agent running, so nothing else would start the steps after it.
+    if let Some(task) = store.get_task(task_id).ok().flatten().filter(|_| res["ok"] == true) {
+        step_ended(&app, &repo, &db_path, &store, &task);
     }
 
     emit_state(&app, &repo, &store, &state.usage);
@@ -1724,11 +1712,64 @@ fn launch_target(repo: &Path) -> Option<launch::Launch> {
     launch::find(repo, &recent)
 }
 
+/// Whether every one of these steps has ended and something was built. A cancelled step holds up nothing.
+/// Scouting only counts when the goal has no building steps.
+fn all_built(steps: &[&Task]) -> bool {
+    let building = steps.iter().any(|t| !magi_runners::is_scout(&t.title));
+    steps.iter().all(|t| matches!(t.status.as_str(), "done" | "cancelled"))
+        && steps.iter().any(|t| t.status == "done" && !(building && magi_runners::is_scout(&t.title)))
+}
+
+/// The steps that check the work and can start now, because every step that builds it has ended.
+fn ready_checks(steps: &[Task]) -> Vec<&Task> {
+    let (checks, builds): (Vec<&Task>, Vec<&Task>) =
+        steps.iter().partition(|t| magi_runners::waits_for_builds(&t.title, &t.description, ""));
+    if !all_built(&builds) {
+        return Vec::new();
+    }
+    checks.into_iter().filter(|t| t.status == "open").collect()
+}
+
+/// Moves a goal on after one of its steps ended, however that happened: an agent finished it, or the user
+/// skipped, aborted or killed it.
+fn step_ended(app: &AppHandle, repo: &Path, db_path: &Path, store: &Store, step: &Task) {
+    // Two steps can end at once, and each would start the same checks.
+    static STARTING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let Some(goal_id) = step.parent_id else { return };
+    let owner = step.owner_agent.as_deref().unwrap_or("");
+    if !magi_runners::waits_for_builds(&step.title, &step.description, owner) {
+        let _one_at_a_time = STARTING.lock();
+        let state = app.state::<AppState>();
+        let steps = store.list_tasks(None, Some(goal_id)).unwrap_or_default();
+        for check in ready_checks(&steps) {
+            // A step waiting for permission to start is still 'open'.
+            if state.running_tasks.lock().is_ok_and(|g| g.contains_key(&check.id)) {
+                continue;
+            }
+            let (agent, strength) = planned_runner(&check.description);
+            let _ = spawn_agent_task(
+                app.clone(),
+                repo.to_path_buf(),
+                db_path.to_path_buf(),
+                store.clone(),
+                Arc::clone(&state.pending_ask),
+                Arc::clone(&state.running_tasks),
+                Arc::clone(&state.graph_busy),
+                Arc::clone(&state.usage),
+                check.id,
+                &agent,
+                &strength,
+            );
+        }
+    }
+    offer_launch(app, repo, store, goal_id);
+}
+
 /// Asks whether to launch, once every part of a goal has finished and merged.
 fn offer_launch(app: &AppHandle, repo: &Path, store: &Store, goal_id: i64) {
     let parts = store.list_tasks(None, Some(goal_id)).unwrap_or_default();
     // Scouting alone builds nothing: the real plan is still to come.
-    if !parts.iter().all(|t| t.status == "done") || parts.iter().all(|t| magi_runners::is_scout(&t.title)) {
+    if !all_built(&parts.iter().collect::<Vec<_>>()) || parts.iter().all(|t| magi_runners::is_scout(&t.title)) {
         return;
     }
     if let Some(target) = launch_target(repo) {
@@ -2947,7 +2988,7 @@ async fn kill_task_tree(
     state: State<'_, AppState>,
     task_id: i64,
 ) -> Result<Value, String> {
-    let (repo, _db, store) = state.ctx_clone()?;
+    let (repo, db_path, store) = state.ctx_clone()?;
     let removed = store
         .delete_task_tree(task_id)
         .map_err(|e| e.to_string())?;
@@ -2991,6 +3032,10 @@ async fn kill_task_tree(
             "msg": format!("KILLED task tree #{task_id} ({count} tasks removed)"),
         }),
     );
+    // The steps after it may have been waiting for this one only.
+    if let Some(step) = removed.iter().find(|t| t.id == task_id && !matches!(t.status.as_str(), "done" | "cancelled")) {
+        step_ended(&app, &repo, &db_path, &store, step);
+    }
     emit_state(&app, &repo, &store, &state.usage);
     Ok(json!({
         "ok": true,
@@ -3166,6 +3211,36 @@ mod tests {
         let traversed = read_text_file_safe(&dir, Path::new("../outside.txt"), 100);
         assert!(traversed.is_none(), "path traversal must be blocked");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn checks_start_once_every_building_step_has_ended() {
+        let dir = std::env::temp_dir().join(format!("magi-checks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(dir.join("t.db")).unwrap();
+        store.init().unwrap();
+        let goal = store.create_task("goal", "", None).unwrap()["task"]["id"].as_i64().unwrap();
+        for (title, desc) in [
+            ("Scout: look", ""),
+            ("a", "[agent: claude | strength: light | kind: build]"),
+            ("b", "[agent: claude | strength: light | kind: build]"),
+            ("check", "[agent: claude | strength: light | kind: test]"),
+        ] {
+            store.create_task(title, desc, Some(goal)).unwrap();
+        }
+        let ready = |statuses: [&str; 4]| {
+            let mut steps = store.list_tasks(None, Some(goal)).unwrap();
+            steps.iter_mut().zip(statuses).for_each(|(t, s)| t.status = s.to_string());
+            ready_checks(&steps).len()
+        };
+        assert_eq!(ready(["done", "done", "in_progress", "open"]), 0, "one is still being built or merged");
+        assert_eq!(ready(["done", "done", "blocked", "open"]), 0);
+        assert_eq!(ready(["done", "done", "done", "open"]), 1);
+        assert_eq!(ready(["done", "done", "cancelled", "open"]), 1, "a cancelled step stalled the check");
+        assert_eq!(ready(["done", "cancelled", "cancelled", "open"]), 0, "nothing was built");
+        assert_eq!(ready(["done", "done", "done", "in_progress"]), 0, "already started");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
