@@ -289,7 +289,7 @@ pub async fn settle_proposal(
                 state.usage.clone(),
                 task_id,
                 &agent,
-                p.strength.as_deref().unwrap_or("medium"),
+                &p.strength.unwrap_or_else(|| crate::parse_strength_from_desc(&task.description)),
             )?;
         }
         other => return Err(format!("unknown action {other}")),

@@ -2760,6 +2760,10 @@ function refreshDrawer() {
         </div>
       </div>
       <div class="setting-group">
+        <div class="setting-label">WHO DOES WHAT (THIS REPO, NEW PLANS)</div>
+        ${routesHtml()}
+      </div>
+      <div class="setting-group">
         <div class="setting-label">AUTO CODEGRAPH (DEFAULT ON)</div>
         <div class="setting-row">
           <button data-set-autograph="true" class="${autoCodegraph ? 'active-demo' : ''}">On</button>
@@ -2845,21 +2849,51 @@ const PLAN_MODELS = {
   antigravity: { light: 'gemini hydrogen', medium: 'gemini carbon', heavy: 'gemini neon' },
   local: { light: 'haiku', medium: 'haiku', heavy: 'haiku' },
 };
+// The agent and model the user picked for each kind of task. The app sends the real table.
+let taskRoutes = {
+  kinds: [
+    { id: 'build', label: 'Code', choice: 'claude' },
+    { id: 'modelling', label: '3D modelling', choice: 'claude' },
+    { id: 'creative', label: 'Creative (art, story, visual style)', choice: 'antigravity' },
+    { id: 'test', label: 'Testing', choice: 'antigravity' },
+    { id: 'docs', label: 'Docs', choice: '' },
+    { id: 'scout', label: 'Scouting', choice: '' },
+  ],
+  agents: [
+    { id: 'claude', label: 'Claude', models: ['Haiku', 'Sonnet', 'Opus'] },
+    { id: 'antigravity', label: 'Antigravity', models: ['Gemini Hydrogen', 'Gemini Carbon', 'Gemini Neon'] },
+  ],
+};
+const kindLabel = id => (taskRoutes.kinds.find(k => k.id === id) || { label: '' }).label;
+
+function routesHtml() {
+  const option = (value, label, cur) => `<option value="${value}"${value === cur ? ' selected' : ''}>${escapeHtml(label)}</option>`;
+  return taskRoutes.kinds.map(k =>
+    `<div class="setting-row" style="align-items:center"><span style="flex:1">${escapeHtml(k.label)}</span>` +
+    `<select class="pr-in" style="flex:1" data-route-kind="${k.id}" aria-label="${escapeHtml(k.label)}">` +
+    option('', 'Planner decides', k.choice) +
+    taskRoutes.agents.map(a =>
+      option(a.id, `${a.label} (auto size)`, k.choice) +
+      a.models.map((m, i) => option(`${a.id}:${['light', 'medium', 'heavy'][i]}`, `${a.label}: ${m}`, k.choice)).join('')
+    ).join('') + '</select></div>').join('');
+}
+
 const PLAN_EFFORTS = { light: 'LIGHT', medium: 'MEDIUM', heavy: 'HEAVY' };
 const STARTED_PLANS = new Set();
 
 function parseStep(task) {
   let body = String(task.description || '');
-  let agent = 'claude', strength = 'medium', why = '';
-  const head = body.match(/^\[agent: *(\w+) *\| *strength: *(\w+)\]\n?/i);
+  let agent = 'claude', strength = 'medium', kind = '', why = '';
+  const head = body.match(/^\[agent: *(\w+) *\| *strength: *(\w+)(?: *\| *kind: *(\w+))?\]\n?/i);
   if (head) {
     agent = PLAN_AGENTS[head[1].toLowerCase()] ? head[1].toLowerCase() : 'claude';
     strength = PLAN_EFFORTS[head[2].toLowerCase()] ? head[2].toLowerCase() : 'medium';
+    kind = (head[3] || '').toLowerCase();
     body = body.slice(head[0].length);
   }
   const w = body.lastIndexOf('\nWhy: ');
   if (w >= 0) { why = body.slice(w + 6).trim(); body = body.slice(0, w); }
-  return { id: task.id, title: task.title, agent, strength, description: body.trim(), why };
+  return { id: task.id, title: task.title, agent, strength, kind, description: body.trim(), why };
 }
 
 // The goal and its steps, when nothing under it has started yet (finished scouting aside).
@@ -2937,10 +2971,11 @@ function renderPlanReview() {
         `TITLE<input class="pr-in" data-plan-field="title" value="${escapeHtml(f.title)}">` +
         `<div style="display:flex;gap:6px"><div style="flex:1">AGENT${pick('agent', { claude: PLAN_AGENTS.claude, antigravity: PLAN_AGENTS.antigravity }, f.agent)}</div>` +
         `<div style="flex:1">EFFORT${pick('strength', PLAN_EFFORTS, f.strength)}</div></div>` +
+        `TYPE${pick('kind', Object.fromEntries([['', 'Not set'], ...taskRoutes.kinds.map(k => [k.id, k.label])]), f.kind || '')}` +
         `INSTRUCTIONS<textarea class="pr-in" rows="6" data-plan-field="description">${escapeHtml(f.description)}</textarea>` +
         `<div class="setting-row"><button data-plan-opt="save">Save step</button><button data-plan-opt="revert">Cancel edit</button></div></div>`;
     }
-    return `<div class="b-msg pr-step"><div class="b-msg-head">${number} // ${PLAN_AGENTS[x.agent]} // ${PLAN_EFFORTS[x.strength]} (${PLAN_MODELS[x.agent][x.strength]})</div>` +
+    return `<div class="b-msg pr-step"><div class="b-msg-head">${number} // ${PLAN_AGENTS[x.agent]} // ${PLAN_EFFORTS[x.strength]} (${PLAN_MODELS[x.agent][x.strength]})${kindLabel(x.kind) ? ` // ${escapeHtml(kindLabel(x.kind).toUpperCase())}` : ''}</div>` +
       `<div class="pr-title">${escapeHtml(x.title)}</div>` +
       (x.why ? `<div class="pr-why">WHY: ${escapeHtml(x.why)}</div>` : '') +
       `<div class="pr-desc">${escapeHtml(x.description)}</div>` +
@@ -3038,7 +3073,7 @@ async function planAction(btn) {
   if (op === 'edit') { d.editing = i; d.draft = { ...d.steps[i] }; }
   else if (op === 'add') {
     d.editing = d.steps.length;
-    d.draft = { title: '', agent: 'claude', strength: 'medium', description: '', why: 'Added by you.' };
+    d.draft = { title: '', agent: 'claude', strength: 'medium', kind: '', description: '', why: 'Added by you.' };
   } else if (op === 'revert') d.editing = null;
   else return;
   document.activeElement.blur();
@@ -4120,6 +4155,20 @@ function setTheme(mode) {
   localStorage.setItem('magi_theme', currentTheme);
   if (drawerTarget && drawerTarget.kind === 'settings') refreshDrawer();
 }
+
+$('d-log').addEventListener('change', async e => {
+  const kind = e.target.dataset.routeKind;
+  if (!kind) return;
+  const choice = e.target.value;
+  try {
+    if (window.MAGI_BRIDGE.isTauri) await window.MAGI_BRIDGE.invoke('set_task_route', { kind, choice });
+    taskRoutes.kinds.find(k => k.id === kind).choice = choice;
+    termLog('MAGI', 'ROUTES', `${kindLabel(kind)}: ${e.target.selectedOptions[0].text}`, 'ok');
+  } catch (err) {
+    termLog('MAGI', 'ERR', 'set_task_route failed: ' + err, 'err');
+    refreshDrawer();
+  }
+});
 
 $('d-log').addEventListener('click', async (e) => {
   const th = e.target.dataset.setTheme;
@@ -5216,6 +5265,10 @@ function applyLiveState(state) {
     magiBackup = state.power_mode === 'low_power';
     magiBackupReason = magiBackup ? 'LOW POWER LOCKDOWN ACTIVE' : '';
     renderMagi();
+  }
+  if (state.task_routes && JSON.stringify(state.task_routes) !== JSON.stringify(taskRoutes)) {
+    taskRoutes = state.task_routes;
+    if (drawerTarget && drawerTarget.kind === 'settings') refreshDrawer();
   }
   if (state.proposals) LIVE_PROPOSALS = state.proposals;
   if (typeof state.auto_prod === 'boolean' && state.auto_prod !== autoProd) {

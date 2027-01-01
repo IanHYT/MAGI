@@ -11,7 +11,7 @@ use magi_core::db::{Store, Task};
 use magi_core::CoreError;
 use magi_git::{strip_win_verbatim, GitError, WorktreeManager};
 use magi_runners::{
-    hit_limit, load_providers, mcp_servers_json, BackupPowerError, BackupPowerRouter, OnEvent,
+    hit_limit, load_providers, mcp_servers_json, waits_for_builds, BackupPowerError, BackupPowerRouter, OnEvent,
     RunResult, Runner, RunnerError,
 };
 use serde_json::Value;
@@ -222,23 +222,24 @@ impl Orchestrator {
         };
 
         let mut base_ref = "HEAD".to_string();
-        if agent == "antigravity" {
+        if waits_for_builds(&claimed_task.title, &claimed_task.description, agent) {
             if let Some(pid) = claimed_task.parent_id {
                 if let Ok(siblings) = self.store.list_tasks(None, Some(pid)) {
                     for sib in siblings.into_iter().rev() {
-                        if sib.owner_agent.as_deref() == Some("claude") {
+                        let Some(owner) = sib.owner_agent.as_deref() else { continue };
+                        if !waits_for_builds(&sib.title, &sib.description, owner) {
                             let cand = sib
                                 .branch_name
                                 .clone()
                                 .filter(|b| !b.trim().is_empty())
-                                .unwrap_or_else(|| format!("agent/claude-{}", sib.id));
+                                .unwrap_or_else(|| format!("agent/{owner}-{}", sib.id));
                             // A branch with nothing unmerged (a scout's) is older than the main one.
                             if self.wt.branch_exists(&cand).await
                                 && !self.wt.diff(&cand, "HEAD").await?.1.trim().is_empty()
                             {
                                 (self.say)(
                                     "info",
-                                    &format!("antigravity task #{task_id} branching from {cand}"),
+                                    &format!("{agent} task #{task_id} branching from {cand}"),
                                 );
                                 base_ref = cand;
                                 break;

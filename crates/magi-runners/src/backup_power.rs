@@ -92,7 +92,7 @@ pub struct Subtask {
     /// One line on why this subtask and this agent.
     #[serde(default)]
     pub why: String,
-    /// build, test, docs or scout.
+    /// One of `routing::KINDS`, or empty when the planner gave none.
     #[serde(default)]
     pub kind: String,
 }
@@ -271,8 +271,10 @@ pub const PLANNER_CONTEXT_RULE: &str = "You are given the project's file names a
 The coding agents can read every file themselves, so for a change or bug fix in an existing project return \
 a 'claude' subtask that makes the change. Use a scout only when you cannot tell what to ask for. \
 Unless you reply [], first write one line starting 'REASONING:' saying how you split the work, then the JSON array. \
-Give every object two more keys: 'why' (one short line on why it exists and why that agent) and 'kind' \
-('build', 'test', 'docs' or 'scout').";
+Give every object two more keys: 'why' (one short line on why it exists and why that agent) and 'kind': \
+'build' (code), 'modelling' (3D models, meshes, scenes, CAD), 'creative' (art, story, writing, visual style, names), \
+'test', 'docs' or 'scout'. The user has chosen an agent for each kind, so label the kind by the work itself. \
+When a request has a substantial creative or 3D modelling part besides the code, give that part its own subtask.";
 
 const PLAN_ATTEMPTS: usize = 3;
 
@@ -311,15 +313,17 @@ pub fn ensure_test_suite_subtask(goal: &str, subtasks: &mut Vec<Subtask>) {
     if all_recon {
         return;
     }
-    let has_agy_test = subtasks.iter().any(|s| {
+    let has_test = subtasks.iter().any(|s| {
         let title = s.title.to_lowercase();
-        s.agent == "antigravity"
-            && (title.contains("test")
+        s.kind == "test"
+            || s.kind.is_empty()
+                && s.agent == "antigravity"
+                && (title.contains("test")
                 || title.contains("verify")
                 || title.contains("check")
                 || title.contains("review"))
     });
-    if !has_agy_test {
+    if !has_test {
         if subtasks.len() >= 5 {
             subtasks.truncate(4);
         }
@@ -331,7 +335,7 @@ pub fn ensure_test_suite_subtask(goal: &str, subtasks: &mut Vec<Subtask>) {
             agent: "antigravity".to_string(),
             strength: "medium".to_string(),
             why: String::new(),
-            kind: String::new(),
+            kind: "test".to_string(),
         });
     }
     add_hard_testing(goal, subtasks);
@@ -339,7 +343,7 @@ pub fn ensure_test_suite_subtask(goal: &str, subtasks: &mut Vec<Subtask>) {
 
 /// A big build also gets agents whose only job is to break it. Small ones keep the single test step.
 fn add_hard_testing(goal: &str, subtasks: &mut Vec<Subtask>) {
-    let builds: Vec<&Subtask> = subtasks.iter().filter(|s| s.agent == "claude" && !is_scout(&s.title)).collect();
+    let builds: Vec<&Subtask> = subtasks.iter().filter(|s| !is_scout(&s.title) && (s.kind == "build" || s.kind.is_empty() && s.agent == "claude")).collect();
     if builds.len() < 2 && !builds.iter().any(|s| s.strength == "heavy") {
         return;
     }
@@ -442,8 +446,8 @@ pub fn extract_json_array(text: &str) -> Result<Vec<Subtask>, BackupPowerError> 
                 };
                 let text = |key: &str| obj.get(key).and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
                 let kind = match text("kind").to_lowercase() {
-                    k if matches!(k.as_str(), "build" | "test" | "docs" | "scout") => k,
                     _ if is_scout(&title) => "scout".to_string(),
+                    k if crate::routing::known_kind(&k) => k,
                     _ => String::new(),
                 };
                 out.push(Subtask {
@@ -746,7 +750,7 @@ impl BackupPowerRouter {
                 "subtasks": { "type": "array", "items": {
                     "type": "object",
                     "properties": { "title": text_field, "description": text_field, "agent": text_field, "strength": text_field, "why": text_field, "kind": text_field },
-                    "required": ["title", "description", "agent", "strength"]
+                    "required": ["title", "description", "agent", "strength", "kind"]
                 } }
             },
             "required": ["reasoning", "subtasks"]

@@ -29,6 +29,28 @@ pub(crate) fn set_run_mode(
     Ok(json!({ "ok": true, "run_mode": mode }))
 }
 
+/// The user's choice of agent and model for each kind of work.
+pub(crate) fn task_routes(store: &Store) -> magi_runners::routing::Routes {
+    magi_runners::load_routes(store.get_meta("task_routes").ok().flatten().as_deref())
+}
+
+/// `choice` is "" (planner decides), an agent, or "agent:strength".
+#[tauri::command]
+pub(crate) fn set_task_route(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    kind: String,
+    choice: String,
+) -> Result<(), String> {
+    let (repo, _db, store) = state.ctx_clone()?;
+    let mut routes = task_routes(&store);
+    magi_runners::set_route(&mut routes, &kind, &choice)?;
+    let saved = serde_json::to_string(&routes).map_err(|e| e.to_string())?;
+    store.set_meta("task_routes", &saved).map_err(|e| e.to_string())?;
+    emit_state(&app, &repo, &store, &state.usage);
+    Ok(())
+}
+
 #[derive(Debug, Clone, serde::Deserialize)]
 pub(crate) struct PlanStep {
     title: String,
@@ -40,6 +62,8 @@ pub(crate) struct PlanStep {
     strength: String,
     #[serde(default)]
     why: String,
+    #[serde(default)]
+    kind: String,
 }
 
 impl PlanStep {
@@ -55,7 +79,8 @@ impl PlanStep {
             _ => "medium",
         };
         let mut out = format!(
-            "[agent: {agent} | strength: {strength}]\n{}",
+            "{}\n{}",
+            magi_runners::task_tag(agent, strength, &self.kind),
             self.description.trim()
         );
         if !self.why.trim().is_empty() {
@@ -169,10 +194,11 @@ pub(crate) async fn revise_plan(
         User feedback: {feedback}\n\n\
         Apply exactly what the feedback asks and leave every other step unchanged, word for word. \
         'strength' picks the model: light (fastest), medium, heavy (strongest). \
-        'agent' is 'claude' or 'antigravity'. If the user says something needs no testing, remove that \
+        'agent' is 'claude' or 'antigravity'. 'kind' is 'build', 'modelling', 'creative', 'test', 'docs' or 'scout'; \
+        'test' steps start after all the others finish. If the user says something needs no testing, remove that \
         testing from the steps and do not add it back.\n\
         Reply ONLY with a JSON object: {{\"note\": \"one or two sentences saying what you changed, or why you changed nothing\", \
-        \"steps\": [{{\"title\": \"\", \"description\": \"\", \"agent\": \"\", \"strength\": \"\", \"why\": \"\"}}]}}"
+        \"steps\": [{{\"title\": \"\", \"description\": \"\", \"agent\": \"\", \"strength\": \"\", \"kind\": \"\", \"why\": \"\"}}]}}"
     );
     let mut reply = None;
     if coordinator_mode(&store) == "claude" {
@@ -206,11 +232,11 @@ mod tests {
 
     #[test]
     fn parse_revision_reads_a_fenced_reply() {
-        let r = parse_revision("Sure {not json}\n```json\n{\"note\":\"n\",\"steps\":[{\"title\":\"t\",\"strength\":\"heavy\",\"why\":\"a\\nb\"}]}\n```").unwrap();
+        let r = parse_revision("Sure {not json}\n```json\n{\"note\":\"n\",\"steps\":[{\"title\":\"t\",\"strength\":\"heavy\",\"kind\":\"modelling\",\"why\":\"a\\nb\"}]}\n```").unwrap();
         assert_eq!(r.note, "n");
         assert_eq!(
             r.steps[0].stored_description(),
-            "[agent: claude | strength: heavy]\n\nWhy: a b"
+            "[agent: claude | strength: heavy | kind: modelling]\n\nWhy: a b"
         );
         assert!(parse_revision("no plan here").is_none());
     }
