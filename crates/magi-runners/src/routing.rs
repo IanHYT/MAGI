@@ -71,12 +71,23 @@ pub fn set_route(routes: &mut Routes, kind: &str, choice: &str) -> Result<(), St
 /// Puts the user's table over whatever the planner picked. A step with no kind is left alone.
 pub fn apply_routes(routes: &Routes, subtasks: &mut [Subtask]) {
     for step in subtasks {
+        // Small planners file 3D work under art, which would send it to the wrong model.
+        if step.kind == "creative" && makes_3d(&format!("{} {}", step.title, step.description)) {
+            step.kind = "modelling".to_string();
+        }
         let Some((agent, strength)) = routes.get(&step.kind).and_then(|c| parse_choice(c)) else { continue };
         step.agent = agent.to_string();
         if let Some(strength) = strength {
             step.strength = strength.to_string();
         }
     }
+}
+
+/// Whether the text is about making a 3D object, not just about a 3D game.
+fn makes_3d(text: &str) -> bool {
+    const SIGNS: &[&str] = &["3d model", "3d mesh", "3d asset", "3d object", "3d sculpt", "blender", "glb", "gltf", "low poly", "low-poly"];
+    let text = text.to_lowercase();
+    SIGNS.iter().any(|sign| text.contains(sign))
 }
 
 /// What the settings screen draws.
@@ -150,6 +161,18 @@ mod tests {
         apply_routes(&routes, &mut plan);
         let got: Vec<_> = plan.iter().map(|s| (s.agent.as_str(), s.strength.as_str())).collect();
         assert_eq!(got, [("antigravity", "medium"), ("claude", "heavy"), ("antigravity", "medium"), ("antigravity", "medium")]);
+    }
+
+    #[test]
+    fn three_d_work_filed_as_art_still_goes_to_the_modeller() {
+        let mut sword = step("creative", "claude");
+        sword.description = "Make a 3D model of a sword in Blender and export it as GLB".into();
+        let mut story = step("creative", "claude");
+        story.description = "Write the backstory for the 3D space game".into();
+        let mut plan = vec![sword, story];
+        apply_routes(&load_routes(None), &mut plan);
+        assert_eq!((plan[0].kind.as_str(), plan[0].agent.as_str()), ("modelling", "claude"));
+        assert_eq!((plan[1].kind.as_str(), plan[1].agent.as_str()), ("creative", "antigravity"));
     }
 
     #[test]

@@ -1,7 +1,8 @@
 //! Backup Power failover router over free-tier OpenAI-compatible APIs (plus local Ollama).
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use regex::RegexBuilder;
@@ -64,6 +65,45 @@ impl Provider {
     pub fn configured(&self) -> bool {
         self.api_key().is_some()
     }
+
+    fn cooldown_key(&self) -> CooldownKey {
+        (self.base_url.trim_end_matches('/').to_string(), self.model.clone(), self.api_key_env.clone())
+    }
+
+    fn cooling_until(&self) -> Option<Instant> {
+        cooldowns().get(&self.cooldown_key()).copied().filter(|until| *until > Instant::now())
+    }
+
+    fn cool_down(&self, wait: Duration) {
+        let until = Instant::now() + wait;
+        cooldowns().insert(self.cooldown_key(), until);
+    }
+
+    /// On this machine, where the user can start or fix the server at any moment.
+    fn is_local(&self) -> bool {
+        reqwest::Url::parse(&self.base_url).is_ok_and(|url| {
+            url.host_str().is_some_and(|host| host == "localhost" || host == "[::1]" || host.starts_with("127."))
+        })
+    }
+
+    /// Cooldown after a request that got no usable answer. A local server gets only a short one.
+    fn failure_wait(&self, timed_out: bool) -> Duration {
+        Duration::from_secs(match (self.is_local(), timed_out) {
+            (true, false) => 3,
+            (true, true) => 10,
+            (false, _) => 60,
+        })
+    }
+}
+
+/// Base URL, model and key variable name: what identifies an endpoint. Never the key itself.
+type CooldownKey = (String, String, String);
+
+/// Shared by every router, because callers build a new router for almost every call.
+static COOLDOWNS: Mutex<BTreeMap<CooldownKey, Instant>> = Mutex::new(BTreeMap::new());
+
+fn cooldowns() -> MutexGuard<'static, BTreeMap<CooldownKey, Instant>> {
+    COOLDOWNS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -135,30 +175,60 @@ pub fn default_providers() -> Vec<Provider> {
     ]
 }
 
+/// The repo's `backup_power.json`: `None` when there is no such file, `Err` when it cannot be used.
+fn read_config(repo: Option<&Path>) -> Option<Result<Vec<Provider>, String>> {
+    let cfg = repo?.join(".harness").join("backup_power.json");
+    if !cfg.exists() {
+        return None;
+    }
+    let parsed = std::fs::read_to_string(&cfg)
+        .map_err(|e| e.to_string())
+        .and_then(|raw| serde_json::from_str(&raw).map_err(|e| e.to_string()));
+    Some(parsed.map_err(|e| format!("{} ignored, using the default providers: {e}", cfg.display())))
+}
+
+/// Why `<repo>/.harness/backup_power.json` is being ignored, or `None` when it is fine or absent.
+pub fn provider_config_problem(repo: Option<&Path>) -> Option<String> {
+    read_config(repo)?.err()
+}
+
 /// Load `<repo>/.harness/backup_power.json` if present, else return `default_providers()`.
+/// A file that cannot be used is reported on stderr once; see `provider_config_problem`.
 pub fn load_providers(repo: Option<&Path>) -> Vec<Provider> {
-    if let Some(r) = repo {
-        let cfg = r.join(".harness").join("backup_power.json");
-        if cfg.exists() {
-            if let Ok(raw) = std::fs::read_to_string(&cfg) {
-                if let Ok(parsed) = serde_json::from_str::<Vec<Provider>>(&raw) {
-                    return parsed;
-                }
-            }
-        }
+    static REPORTED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+    let problem = match read_config(repo) {
+        Some(Ok(parsed)) => return parsed,
+        Some(Err(problem)) => problem,
+        None => return default_providers(),
+    };
+    if REPORTED.lock().unwrap_or_else(|e| e.into_inner()).insert(problem.clone()) {
+        eprintln!("{problem}");
     }
     default_providers()
 }
 
-fn retry_after(headers: &HeaderMap, default_secs: f64) -> Duration {
-    if let Some(val) = headers.get("retry-after") {
-        if let Ok(s) = val.to_str() {
-            if let Ok(secs) = s.trim().parse::<f64>() {
-                return Duration::from_secs_f64(secs.max(1.0));
-            }
-        }
+/// Longest `Retry-After` honoured. Also keeps a nonsense value from overflowing the clock.
+const MAX_RETRY_AFTER_SECS: f64 = 86_400.0;
+
+fn retry_after(headers: &HeaderMap, default: Duration) -> Duration {
+    headers
+        .get("retry-after")
+        .and_then(|val| val.to_str().ok())
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .filter(|secs| secs.is_finite())
+        .map(|secs| Duration::from_secs_f64(secs.clamp(1.0, MAX_RETRY_AFTER_SECS)))
+        .unwrap_or(default)
+}
+
+/// A short one-line piece of an error body, as `: text`, or nothing for an empty body.
+fn excerpt(body: &str) -> String {
+    const MAX_CHARS: usize = 200;
+    let line = body.split_whitespace().collect::<Vec<_>>().join(" ");
+    match line.char_indices().nth(MAX_CHARS) {
+        _ if line.is_empty() => String::new(),
+        Some((end, _)) => format!(": {}...", &line[..end]),
+        None => format!(": {line}"),
     }
-    Duration::from_secs_f64(default_secs)
 }
 
 fn strip_think_tags(text: &str) -> String {
@@ -273,7 +343,7 @@ a 'claude' subtask that makes the change. Use a scout only when you cannot tell 
 Unless you reply [], first write one line starting 'REASONING:' saying how you split the work, then the JSON array. \
 Give every object two more keys: 'why' (one short line on why it exists and why that agent) and 'kind': \
 'build' (code), 'modelling' (3D models, meshes, scenes, CAD), 'creative' (art, story, writing, visual style, names), \
-'test', 'docs' or 'scout'. The user has chosen an agent for each kind, so label the kind by the work itself. \
+'test', 'docs' or 'scout'. Making a 3D object is always 'modelling', never 'creative'. The user has chosen an agent for each kind, so label the kind by the work itself. \
 When a request has a substantial creative or 3D modelling part besides the code, give that part its own subtask.";
 
 const PLAN_ATTEMPTS: usize = 3;
@@ -471,6 +541,20 @@ pub fn extract_json_array(text: &str) -> Result<Vec<Subtask>, BackupPowerError> 
     Ok(out)
 }
 
+/// Starts the cooldown for a request that broke off, and says what happened.
+fn request_failed(provider: &Provider, e: &reqwest::Error) -> String {
+    let wait = provider.failure_wait(e.is_timeout());
+    provider.cool_down(wait);
+    let kind = if e.is_timeout() {
+        "Timeout"
+    } else if e.is_connect() {
+        "ConnectionError"
+    } else {
+        "RequestError"
+    };
+    format!("{kind} (cooldown {}s)", wait.as_secs())
+}
+
 pub struct BackupPowerRouter {
     providers: Mutex<Vec<Provider>>,
     client: reqwest::Client,
@@ -494,12 +578,15 @@ impl BackupPowerRouter {
         guard
             .iter()
             .map(|p| {
+                let mut p = p.clone();
+                p.cooldown_until = p.cooling_until();
                 let cd = p
                     .cooldown_until
                     .and_then(|until| until.checked_duration_since(now))
                     .map(|d| d.as_secs_f64())
                     .unwrap_or(0.0);
-                (p.clone(), p.configured(), cd)
+                let configured = p.configured();
+                (p, configured, cd)
             })
             .collect()
     }
@@ -559,31 +646,23 @@ impl BackupPowerRouter {
         }
         full_messages.extend_from_slice(messages);
 
-        let len = {
-            let guard = self.providers.lock().expect("providers mutex poisoned");
-            guard.len()
-        };
+        let providers = self.providers.lock().expect("providers mutex poisoned").clone();
+        let only_one = providers.len() == 1;
+        // With nowhere else to go, skipping the one usable provider would only refuse a retry by hand.
+        let has_alternative = providers.iter().filter(|p| p.configured()).count() > 1;
 
         let mut errors = Vec::new();
 
-        for idx in 0..len {
-            let provider = {
-                let guard = self.providers.lock().expect("providers mutex poisoned");
-                guard[idx].clone()
-            };
-
+        for provider in providers {
             let Some(api_key) = provider.api_key() else {
                 errors.push(format!("{}: missing {}", provider.name, provider.api_key_env));
                 continue;
             };
 
-            let now = Instant::now();
-            if let Some(until) = provider.cooldown_until {
-                if until > now {
-                    let left = (until - now).as_secs_f64();
-                    errors.push(format!("{}: cooldown ({left:.0}s left)", provider.name));
-                    continue;
-                }
+            if let Some(until) = provider.cooling_until().filter(|_| has_alternative) {
+                let left = until.saturating_duration_since(Instant::now()).as_secs_f64();
+                errors.push(format!("{}: cooldown ({left:.0}s left)", provider.name));
+                continue;
             }
 
             // Ollama's OpenAI endpoint cannot set the context size and silently cuts long prompts
@@ -641,7 +720,7 @@ impl BackupPowerRouter {
             let resp_res = self
                 .client
                 .post(&url)
-                .bearer_auth(api_key)
+                .bearer_auth(&api_key)
                 // Thinking makes a large local model much slower; don't fail over because of the logging.
                 .timeout(if crate::trace::enabled() { timeout.max(Duration::from_secs(1200)) } else { timeout })
                 .json(&body)
@@ -650,50 +729,52 @@ impl BackupPowerRouter {
 
             match resp_res {
                 Err(e) => {
-                    let mut guard = self.providers.lock().expect("providers mutex poisoned");
-                    guard[idx].cooldown_until = Some(Instant::now() + Duration::from_secs(60));
-                    let kind = if e.is_timeout() {
-                        "Timeout"
-                    } else if e.is_connect() {
-                        "ConnectionError"
-                    } else {
-                        "RequestError"
-                    };
-                    errors.push(format!("{}: {kind} (cooldown 60s)", provider.name));
+                    errors.push(format!("{}: {}", provider.name, request_failed(&provider, &e)));
                     trace.write("error", serde_json::json!(e.to_string()));
                 }
                 Ok(resp) => {
                     let status = resp.status();
+                    let wait = retry_after(resp.headers(), provider.failure_wait(true));
                     if !status.is_success() {
                         trace.write("error", serde_json::json!({ "status": status.as_u16() }));
-                    }
-                    if status.as_u16() == 429 {
-                        let wait = retry_after(resp.headers(), 60.0);
-                        let mut guard = self.providers.lock().expect("providers mutex poisoned");
-                        guard[idx].cooldown_until = Some(Instant::now() + wait);
-                        errors.push(format!(
-                            "{}: 429 rate limited (cooldown {:.0}s)",
-                            provider.name,
-                            wait.as_secs_f64()
-                        ));
-                    } else if status.is_server_error() {
-                        let wait = retry_after(resp.headers(), 60.0);
-                        let mut guard = self.providers.lock().expect("providers mutex poisoned");
-                        guard[idx].cooldown_until = Some(Instant::now() + wait);
-                        errors.push(format!(
-                            "{}: HTTP {} (cooldown {:.0}s)",
-                            provider.name,
-                            status.as_u16(),
-                            wait.as_secs_f64()
-                        ));
-                    } else if !status.is_success() {
-                        let body = resp.text().await.unwrap_or_default();
-                        return Err(BackupPowerError::HttpStatus {
-                            status: status.as_u16(),
-                            body,
-                        });
+                        let mut body = resp.text().await.unwrap_or_default();
+                        // Some services quote the key they were sent. Without a key variable it is a placeholder.
+                        if !provider.api_key_env.is_empty() {
+                            body = body.replace(&api_key, "[key]");
+                        }
+                        let code = status.as_u16();
+                        if code == 429 || status.is_server_error() {
+                            provider.cool_down(wait);
+                            let what = if code == 429 { "429 rate limited".to_string() } else { format!("HTTP {code}") };
+                            errors.push(format!(
+                                "{}: {what} (cooldown {:.0}s){}",
+                                provider.name,
+                                wait.as_secs_f64(),
+                                excerpt(&body)
+                            ));
+                        } else if only_one {
+                            return Err(BackupPowerError::HttpStatus { status: code, body });
+                        } else {
+                            errors.push(format!("{}: HTTP {code}{}", provider.name, excerpt(&body)));
+                        }
                     } else {
-                        let payload: Value = resp.json().await?;
+                        let text = match resp.text().await {
+                            Ok(text) => text,
+                            Err(e) => {
+                                errors.push(format!("{}: {}", provider.name, request_failed(&provider, &e)));
+                                trace.write("error", serde_json::json!(e.to_string()));
+                                continue;
+                            }
+                        };
+                        let payload: Value = match serde_json::from_str(&text) {
+                            Ok(payload) => payload,
+                            Err(e) => {
+                                errors.push(format!("{}: HTTP {} but the reply was not JSON ({e})", provider.name, status.as_u16()));
+                                trace.write("error", serde_json::json!(e.to_string()));
+                                continue;
+                            }
+                        };
+                        cooldowns().remove(&provider.cooldown_key());
                         trace.write("response", payload.clone());
                         let msg_obj = payload
                             .get("message")
@@ -1017,6 +1098,121 @@ mod tests {
         assert_eq!(who2, "p2");
         assert_eq!(p1_calls.load(Ordering::SeqCst), 1);
         assert_eq!(p2_calls.load(Ordering::SeqCst), 2);
+    }
+
+    const GOOD: &str = r#"{"choices":[{"message":{"content":"fine"}}]}"#;
+
+    /// A provider that always gives the same answer, with a count of the requests it got.
+    async fn fixed(name: &str, status: u16, body: &str) -> (Provider, Arc<AtomicUsize>) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (seen, body) = (Arc::clone(&calls), body.to_string());
+        let url = spawn_mock_server(move |_, _| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            (status, vec![], body.clone())
+        })
+        .await;
+        (Provider::new(name, url, "", "m"), calls)
+    }
+
+    async fn ask(providers: &[Provider]) -> Result<(String, String), BackupPowerError> {
+        let msg = [ChatMessage { role: "user".into(), content: "hi".into() }];
+        BackupPowerRouter::new(Some(providers.to_vec())).chat(&msg, None, 128, Duration::from_secs(5)).await
+    }
+
+    fn cooling(provider: &Provider) -> f64 {
+        BackupPowerRouter::new(Some(vec![provider.clone()])).available()[0].2
+    }
+
+    #[tokio::test]
+    async fn routers_share_cooldowns() {
+        let (limited, calls) = fixed("limited", 429, "slow down").await;
+        let (good, _) = fixed("good", 200, GOOD).await;
+        let list = [limited.clone(), good];
+        assert_eq!(ask(&list).await.unwrap().0, "good");
+        assert!(cooling(&limited) > 0.0);
+        assert_eq!(ask(&list).await.unwrap().0, "good");
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "the second router must skip it");
+    }
+
+    #[tokio::test]
+    async fn success_clears_a_cooldown_and_a_lone_provider_is_always_tried() {
+        let url = spawn_mock_server(|idx, _| if idx == 0 { (429, vec![], String::new()) } else { (200, vec![], GOOD.to_string()) }).await;
+        let mut keyless = Provider::new("keyless", "http://127.0.0.1:1/v1", "", "m");
+        keyless.api_key_env = "MAGI_TEST_KEY_NEVER_SET".into();
+        let list = [Provider::new("p", url, "", "m"), keyless];
+        assert!(ask(&list).await.is_err());
+        assert!(cooling(&list[0]) > 0.0);
+        assert_eq!(ask(&list).await.unwrap().1, "fine");
+        assert_eq!(cooling(&list[0]), 0.0);
+    }
+
+    #[tokio::test]
+    async fn bad_key_and_malformed_reply_fail_over() {
+        let (bad_key, _) = fixed("bad_key", 401, "no").await;
+        let (garbled, _) = fixed("garbled", 200, "<html>oops").await;
+        let (good, _) = fixed("good", 200, GOOD).await;
+        assert_eq!(ask(&[bad_key.clone(), garbled, good]).await.unwrap().0, "good");
+        assert_eq!(cooling(&bad_key), 0.0, "a bad key needs no cooldown");
+    }
+
+    #[tokio::test]
+    async fn total_failure_names_every_status_but_never_the_key() {
+        std::env::set_var("MAGI_TEST_BACKUP_KEY", "sk-very-secret");
+        let long = format!("sk-very-secret is wrong {}", "\u{e9}".repeat(500));
+        let (mut a, _) = fixed("a", 401, &long).await;
+        a.api_key_env = "MAGI_TEST_BACKUP_KEY".into();
+        let (b, _) = fixed("b", 404, "model missing").await;
+        let (c, _) = fixed("c", 503, "overloaded").await;
+        let (d, _) = fixed("d", 200, "not json").await;
+
+        let err = ask(&[a.clone(), b, c, d]).await.unwrap_err().to_string();
+        for part in ["a: HTTP 401: [key] is wrong", "b: HTTP 404: model missing", "c: HTTP 503", "overloaded", "d: HTTP 200"] {
+            assert!(err.contains(part), "{part} not in {err}");
+        }
+        assert!(!err.contains("sk-very-secret") && err.chars().count() < 600, "{err}");
+
+        // Alone, it is still the error callers can match on.
+        match ask(&[a]).await.unwrap_err() {
+            BackupPowerError::HttpStatus { status: 401, body } => assert!(!body.contains("sk-very-secret")),
+            other => panic!("{other}"),
+        }
+    }
+
+    #[test]
+    fn local_servers_get_short_cooldowns() {
+        for url in ["http://localhost:11434/v1", "http://127.0.0.1:11434", "http://[::1]:11434/v1"] {
+            let p = Provider::new("ollama", url, "", "m");
+            assert!(p.failure_wait(false).as_secs() <= 5 && p.failure_wait(true).as_secs() <= 10, "{url}");
+        }
+        assert_eq!(Provider::new("x", "https://localhost.example.com/v1", "", "m").failure_wait(false).as_secs(), 60);
+    }
+
+    #[test]
+    fn nonsense_retry_after_is_safe() {
+        let wait = |value: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert("retry-after", value.parse().unwrap());
+            retry_after(&headers, Duration::from_secs(60)).as_secs()
+        };
+        assert_eq!((wait("45"), wait("0"), wait("inf"), wait("1e300")), (45, 1, 60, 86_400));
+    }
+
+    #[test]
+    fn broken_config_is_reported_and_defaults_are_used() {
+        let repo = std::env::temp_dir().join(format!("magi-backup-power-{}", std::process::id()));
+        let cfg = repo.join(".harness").join("backup_power.json");
+        std::fs::create_dir_all(cfg.parent().unwrap()).unwrap();
+        assert_eq!(provider_config_problem(Some(&repo)), None);
+
+        std::fs::write(&cfg, "[{ not json").unwrap();
+        let problem = provider_config_problem(Some(&repo)).expect("a problem");
+        assert!(problem.contains("backup_power.json") && problem.contains("line 1"), "{problem}");
+        assert_eq!(load_providers(Some(&repo)).len(), default_providers().len());
+
+        std::fs::write(&cfg, r#"[{"name":"x","base_url":"http://x/v1","model":"m"}]"#).unwrap();
+        assert_eq!(provider_config_problem(Some(&repo)), None);
+        assert_eq!(load_providers(Some(&repo))[0].name, "x");
+        std::fs::remove_dir_all(&repo).unwrap();
     }
 
     #[tokio::test]
