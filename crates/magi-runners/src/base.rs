@@ -45,6 +45,15 @@ pub trait Runner: Send + Sync {
         false
     }
 
+    /// One human-readable line for an event, or `None` to skip it.
+    fn describe(&self, ev: &Value) -> Option<String> {
+        match ev["type"].as_str() {
+            Some("magi_step") => ev["text"].as_str().map(String::from),
+            Some("magi_plan") => Some(format!("PLAN {}", ev["steps"])),
+            _ => None,
+        }
+    }
+
     async fn run(
         &self,
         prompt: &str,

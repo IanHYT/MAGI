@@ -8,15 +8,6 @@ use serde_json::Value;
 
 use crate::base::{find_in_path, parse_json_line, stream_process, OnEvent, RunResult, Runner, RunnerError};
 
-/// Claude model selection by task strength.
-pub fn claude_model_for_strength(strength: &str) -> &'static str {
-    match strength.to_lowercase().as_str() {
-        "light" => "haiku",
-        "heavy" => "opus",
-        _ => "sonnet",
-    }
-}
-
 /// Whitelist instead of bypassing permissions: edits + git/test shells + our harness MCP tools only.
 pub const DEFAULT_ALLOWED: &[&str] = &[
     "Read",
@@ -112,6 +103,10 @@ impl Runner for ClaudeRunner {
 
     fn resumes(&self) -> bool {
         true
+    }
+
+    fn describe(&self, ev: &Value) -> Option<String> {
+        describe(ev)
     }
 
     async fn run(

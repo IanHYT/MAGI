@@ -150,6 +150,14 @@ pub struct Task {
     /// 'merged' or 'empty' when the task is done, 'failed', 'conflict' or 'declined' when it was not merged.
     #[serde(default)]
     pub review: Option<String>,
+    /// Who the plan gave this to, how strong a model, and what kind of work it is. Unset on goals and on
+    /// tasks nobody planned. `owner_agent` is who really ran it.
+    #[serde(default)]
+    pub agent: Option<String>,
+    #[serde(default)]
+    pub strength: Option<String>,
+    #[serde(default)]
+    pub kind: Option<String>,
     /// The steps this task goes through, in order. The tree draws these and nothing else.
     pub stages: Vec<String>,
 }
@@ -159,12 +167,66 @@ impl Task {
     pub fn in_review(&self) -> bool {
         self.status == "in_progress" && self.review.as_deref() == Some("pending")
     }
+
+    pub fn planned_agent(&self) -> &str {
+        self.agent.as_deref().unwrap_or("claude")
+    }
+
+    pub fn planned_strength(&self) -> &str {
+        self.strength.as_deref().unwrap_or("medium")
+    }
+
+    /// Whether this starts only after the building is finished, and works on top of it. A step with no
+    /// kind goes by agent: before kinds existed Antigravity only tested.
+    pub fn waits_for_builds(&self) -> bool {
+        if is_scout(&self.title) {
+            return false;
+        }
+        match self.kind.as_deref() {
+            Some("test") => true,
+            Some("build" | "modelling" | "creative" | "scout") => false,
+            _ => [&self.agent, &self.owner_agent].iter().any(|a| a.as_deref() == Some("antigravity")),
+        }
+    }
+}
+
+/// What a plan decides about a step, besides its text.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Assignment<'a> {
+    pub agent: &'a str,
+    pub strength: &'a str,
+    /// Empty when the planner gave none.
+    pub kind: &'a str,
+}
+
+/// Reads the `[agent: X | strength: Y | kind: Z]` line that held the assignment before it had columns.
+/// Returns agent, strength, kind, and the description without that line.
+fn parse_old_tag(description: &str) -> Option<(String, String, Option<String>, String)> {
+    let (tag, rest) = description.strip_prefix("[agent:")?.split_once(']')?;
+    let mut parts = tag.split('|');
+    let agent = parts.next()?.trim().to_lowercase();
+    let (mut strength, mut kind) = ("medium".to_string(), None);
+    for part in parts {
+        match part.split_once(':') {
+            Some((key, value)) if key.trim() == "strength" => strength = value.trim().to_lowercase(),
+            Some((key, value)) if key.trim() == "kind" => kind = Some(value.trim().to_lowercase()),
+            _ => {}
+        }
+    }
+    // Nothing runs agents on the local model; those steps always went to Claude's lightest.
+    let (agent, strength) = if agent == "local" { ("claude".to_string(), "light".to_string()) } else { (agent, strength) };
+    Some((agent, strength, kind, rest.strip_prefix('\n').unwrap_or(rest).to_string()))
+}
+
+/// Read-only look-around tasks, by the title the planner is told to use.
+fn is_scout(title: &str) -> bool {
+    let title = title.trim_start().to_lowercase();
+    title.starts_with("scout") || title.starts_with("recon")
 }
 
 /// Scouts only look, so there is nothing of theirs to review, test or merge.
 fn stages_for(title: &str) -> Vec<String> {
-    let title = title.trim_start().to_lowercase();
-    let looks_only = title.starts_with("scout") || title.starts_with("recon");
+    let looks_only = is_scout(title);
     let all = ["GATE", "WORKTREE", "AGENT RUN", "REVIEW", "TESTS", "MERGE"];
     all[..if looks_only { 3 } else { all.len() }].iter().map(|s| s.to_string()).collect()
 }
@@ -260,13 +322,31 @@ impl Store {
         conn.execute_batch("PRAGMA busy_timeout=30000; PRAGMA journal_mode=WAL;")?;
         conn.execute_batch(SCHEMA)?;
         drop(conn);
-        // Databases from before reviews were recorded lack this column. The app and its agents'
-        // servers can open one at the same moment, so the check and the change share a transaction.
+        // Older databases lack these columns. The app and its agents' servers can open one at the
+        // same moment, so the checks and the changes share a transaction.
         self.tx(|conn| {
-            let known: i64 =
-                conn.query_row("SELECT COUNT(*) FROM pragma_table_info('tasks') WHERE name='review'", [], |r| r.get(0))?;
-            if known == 0 {
+            let known = |column: &str| {
+                conn.query_row("SELECT COUNT(*) FROM pragma_table_info('tasks') WHERE name=?1", [column], |r| r.get::<_, i64>(0))
+            };
+            if known("review")? == 0 {
                 conn.execute_batch("ALTER TABLE tasks ADD COLUMN review TEXT;")?;
+            }
+            if known("agent")? == 0 {
+                conn.execute_batch(
+                    "ALTER TABLE tasks ADD COLUMN agent TEXT; ALTER TABLE tasks ADD COLUMN strength TEXT; ALTER TABLE tasks ADD COLUMN kind TEXT;",
+                )?;
+                let tagged: Vec<(i64, String)> = conn
+                    .prepare("SELECT id, description FROM tasks WHERE description LIKE '[agent:%'")?
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<Result<_, _>>()?;
+                for (id, description) in tagged {
+                    if let Some((agent, strength, kind, text)) = parse_old_tag(&description) {
+                        conn.execute(
+                            "UPDATE tasks SET agent=?1, strength=?2, kind=?3, description=?4 WHERE id=?5",
+                            params![agent, strength, kind, text, id],
+                        )?;
+                    }
+                }
             }
             Ok(())
         })
@@ -296,7 +376,19 @@ impl Store {
         description: &str,
         parent_id: Option<i64>,
     ) -> Result<Value, CoreError> {
+        self.create_step(title, description, parent_id, Assignment::default())
+    }
+
+    /// `create_task` for a step of a plan, which already says who does it.
+    pub fn create_step(
+        &self,
+        title: &str,
+        description: &str,
+        parent_id: Option<i64>,
+        plan: Assignment<'_>,
+    ) -> Result<Value, CoreError> {
         let limits = *self.limits;
+        let set = |value: &str| (!value.is_empty()).then(|| value.to_string());
         self.tx(|conn| {
             let mut depth = 0_i64;
             if let Some(pid) = parent_id {
@@ -323,8 +415,8 @@ impl Store {
                 }
             }
             conn.execute(
-                "INSERT INTO tasks(title, description, parent_id, depth) VALUES (?1,?2,?3,?4)",
-                params![title, description, parent_id, depth],
+                "INSERT INTO tasks(title, description, parent_id, depth, agent, strength, kind) VALUES (?1,?2,?3,?4,?5,?6,?7)",
+                params![title, description, parent_id, depth, set(plan.agent), set(plan.strength), set(plan.kind)],
             )?;
             let id = conn.last_insert_rowid();
             let task = fetch_task(conn, id)?;
@@ -1034,6 +1126,9 @@ fn row_to_task(row: &Row<'_>) -> rusqlite::Result<Task> {
         created_at: row.get("created_at")?,
         updated_at: row.get("updated_at")?,
         review: row.get("review")?,
+        agent: row.get("agent")?,
+        strength: row.get("strength")?,
+        kind: row.get("kind")?,
         stages: stages_for(&row.get::<_, String>("title")?),
     })
 }
@@ -1541,13 +1636,33 @@ mod tests {
         let old = Connection::open(&path).unwrap();
         old.execute_batch(SCHEMA).unwrap();
         old.execute("INSERT INTO tasks(title, status) VALUES ('old work', 'done')", []).unwrap();
+        old.execute("INSERT INTO tasks(title, description) VALUES ('t', '[agent: antigravity | strength: heavy]\nTest it')", []).unwrap();
+        old.execute("INSERT INTO tasks(title, description) VALUES ('m', '[agent: claude | strength: light | kind: creative]\nDraw')", []).unwrap();
         drop(old);
 
         let store = Store::open(&path).unwrap();
         store.init().unwrap();
         store.init().unwrap();
         let task = store.get_task(1).unwrap().unwrap();
-        assert_eq!((task.status.as_str(), task.review), ("done", None));
+        assert_eq!((task.status.as_str(), task.review, task.agent), ("done", None, None));
+        let test = store.get_task(2).unwrap().unwrap();
+        assert_eq!((test.planned_agent(), test.planned_strength(), test.description.as_str()), ("antigravity", "heavy", "Test it"));
+        assert!(test.waits_for_builds(), "saved before kinds existed");
+        let art = store.get_task(3).unwrap().unwrap();
+        assert_eq!((art.kind.as_deref(), art.description.as_str()), (Some("creative"), "Draw"));
+    }
+
+    #[test]
+    fn only_checking_steps_wait_for_the_build() {
+        let (_dir, store) = test_store(Limits::default());
+        let waits = |title: &str, agent, kind| {
+            let made = store.create_step(title, "", None, Assignment { agent, strength: "light", kind }).unwrap();
+            store.get_task(made["task"]["id"].as_i64().unwrap()).unwrap().unwrap().waits_for_builds()
+        };
+        assert!(!waits("Draw the logo", "antigravity", "creative"));
+        assert!(waits("Test it", "claude", "test"));
+        assert!(!waits("Scout: look", "antigravity", ""));
+        assert!(!waits("Build it", "claude", ""));
     }
 
     #[test]

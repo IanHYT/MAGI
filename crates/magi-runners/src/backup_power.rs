@@ -5,6 +5,7 @@ use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use crate::routing::agent_named;
 use regex::RegexBuilder;
 use reqwest::header::HeaderMap;
 use serde::{Deserialize, Serialize};
@@ -498,12 +499,7 @@ pub fn extract_json_array(text: &str) -> Result<Vec<Subtask>, BackupPowerError> 
                     .unwrap_or("claude")
                     .trim()
                     .to_lowercase();
-                let agent = match raw_agent.as_str() {
-                    "claude" | "antigravity" | "local" => raw_agent,
-                    "agy" | "gemini" => "antigravity".to_string(),
-                    "ollama" => "local".to_string(),
-                    _ => "claude".to_string(),
-                };
+                let agent = agent_named(&raw_agent).map_or("claude", |a| a.id).to_string();
                 let raw_strength = obj
                     .get("strength")
                     .and_then(|v| v.as_str())
@@ -511,6 +507,8 @@ pub fn extract_json_array(text: &str) -> Result<Vec<Subtask>, BackupPowerError> 
                     .trim()
                     .to_lowercase();
                 let strength = match raw_strength.as_str() {
+                    // No agent runs on the local model, so those steps go to Claude's lightest.
+                    _ if matches!(raw_agent.as_str(), "local" | "ollama") => "light".to_string(),
                     "light" | "medium" | "heavy" => raw_strength,
                     _ => "medium".to_string(),
                 };

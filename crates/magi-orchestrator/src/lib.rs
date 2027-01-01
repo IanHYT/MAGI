@@ -11,7 +11,7 @@ use magi_core::db::{Store, Task};
 use magi_core::CoreError;
 use magi_git::{strip_win_verbatim, GitError, WorktreeManager};
 use magi_runners::{
-    hit_limit, load_providers, mcp_servers_json, waits_for_builds, BackupPowerError, BackupPowerRouter, OnEvent,
+    hit_limit, load_providers, mcp_servers_json, BackupPowerError, BackupPowerRouter, OnEvent,
     RunResult, Runner, RunnerError,
 };
 use serde_json::Value;
@@ -189,12 +189,9 @@ impl Orchestrator {
     }
 
     pub async fn run_task(&self, task_id: i64, agent: &str) -> Result<Task, OrchestratorError> {
-        if (agent == "claude" || agent == "antigravity")
-            && self.store.get_power_mode()? == "low_power"
-        {
+        if magi_runners::agent_named(agent).is_some() && self.store.get_power_mode()? == "low_power" {
             return Err(OrchestratorError::Locked(
-                "LOW POWER MODE active: paid runners (claude, antigravity) are locked. \
-                 Run 'harness power normal' to unlock."
+                "LOW POWER MODE active: agents are locked. Set Power Mode to Normal in Settings to unlock."
                     .to_string(),
             ));
         }
@@ -222,7 +219,7 @@ impl Orchestrator {
         };
 
         let mut base_ref = "HEAD".to_string();
-        if waits_for_builds(&claimed_task.title, &claimed_task.description, agent) {
+        if claimed_task.waits_for_builds() {
             if let Some(pid) = claimed_task.parent_id {
                 if let Ok(siblings) = self.store.list_tasks(None, Some(pid)) {
                     for sib in siblings.into_iter().rev() {
@@ -231,7 +228,7 @@ impl Orchestrator {
                             continue;
                         }
                         let Some(owner) = sib.owner_agent.as_deref() else { continue };
-                        if !waits_for_builds(&sib.title, &sib.description, owner) {
+                        if !sib.waits_for_builds() {
                             let cand = sib
                                 .branch_name
                                 .clone()
@@ -337,18 +334,9 @@ impl Orchestrator {
 
         let say_ev = Arc::clone(&self.say);
         let agent_label = agent.to_string();
-        let use_claude_describe = agent == "claude";
+        let describer = Arc::clone(&runner);
         let on_event: OnEvent = Arc::new(move |ev: &Value| {
-            let line = if use_claude_describe {
-                magi_runners::claude::describe(ev)
-            } else {
-                match ev["type"].as_str() {
-                    Some("magi_step") => ev["text"].as_str().map(String::from),
-                    Some("magi_plan") => Some(format!("PLAN {}", ev["steps"])),
-                    _ => None,
-                }
-            };
-            if let Some(line) = line {
+            if let Some(line) = describer.describe(ev) {
                 (say_ev)("agent", &format!("{agent_label}> {line}"));
             }
         });

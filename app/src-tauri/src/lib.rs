@@ -6,12 +6,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use magi_core::skills::{self, Turn};
-use magi_core::db::{Store, Task, USER};
+use magi_core::db::{Assignment, Store, Task, USER};
 use magi_git::WorktreeManager;
 use magi_orchestrator::{AskFn, Orchestrator, SayFn};
 use magi_runners::{
-    claude_model_for_strength, gemini_model_for_strength, load_providers, AntigravityRunner,
-    BackupPowerRouter, ClaudeRunner, Provider, Runner,
+    load_providers, model_for, AntigravityRunner, BackupPowerRouter, Provider, Runner, AGENTS,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -644,19 +643,10 @@ fn build_orchestrator_with(
     pending_ask: Arc<Mutex<HashMap<i64, oneshot::Sender<String>>>>,
     usage: Arc<std::sync::Mutex<UsageStats>>,
     task_id: i64,
-    claude_model: Option<String>,
-    agy_model: Option<String>,
+    strength: &str,
 ) -> Result<Orchestrator, String> {
-    let mut runners: HashMap<String, Arc<dyn Runner>> = HashMap::new();
-    runners.insert(
-        "claude".to_string(),
-        Arc::new(ClaudeRunner::new(claude_model, None, None)),
-    );
-    let agy_runner = match agy_model {
-        Some(m) => AntigravityRunner::new().with_model(m),
-        None => AntigravityRunner::new(),
-    };
-    runners.insert("antigravity".to_string(), Arc::new(agy_runner));
+    let runners: HashMap<String, Arc<dyn Runner>> =
+        AGENTS.iter().map(|a| (a.id.to_string(), a.runner(strength))).collect();
 
     let tests_failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let tests_failed_say = Arc::clone(&tests_failed);
@@ -758,7 +748,7 @@ impl Drop for AbortOnDrop {
 #[allow(clippy::too_many_arguments)]
 /// Says on the task, and in the terminal, that Claude took over Antigravity's work.
 fn note_reroute(app: &AppHandle, store: &Store, task_id: i64, strength: &str) {
-    let msg = format!("Antigravity is out of quota, running on Claude {} instead", claude_model_for_strength(strength));
+    let msg = format!("Antigravity is out of quota, running on Claude {} instead", model_for("claude", strength));
     let _ = store.log_event(task_id, "warn", &msg);
     let _ = app.emit(
         "magi://log",
@@ -780,16 +770,17 @@ fn spawn_agent_task(
     strength: &str,
 ) -> Result<String, String> {
     let mut agent = requested_agent.to_lowercase();
-    if agent == "antigravity" && !AntigravityRunner::new().available() {
+    let known = magi_runners::agent_named(&agent).ok_or_else(|| format!("unknown agent: {agent}"))?;
+    if agent != "claude" && !known.installed() {
         let _ = app.emit(
             "magi://log",
             json!({
                 "level": "warn",
                 "lvl": "warn",
-                "agent": "CASPER • 3",
+                "agent": known.label,
                 "task_id": task_id,
                 "title": format!("#{task_id}"),
-                "msg": "agy CLI not installed — falling back to Claude Code",
+                "msg": format!("{} is not installed — falling back to Claude Code", known.label),
             }),
         );
         agent = "claude".to_string();
@@ -805,13 +796,7 @@ fn spawn_agent_task(
         note_reroute(&app, &store, task_id, strength);
     }
 
-    let claude_model = Some(claude_model_for_strength(strength).to_string());
-    let agy_model = Some(gemini_model_for_strength(strength).to_string());
-    let chosen_model = if agent == "antigravity" {
-        agy_model.clone().unwrap_or_default()
-    } else {
-        claude_model.clone().unwrap_or_default()
-    };
+    let chosen_model = model_for(&agent, strength);
 
     let orch = build_orchestrator_with(
         &app,
@@ -820,8 +805,7 @@ fn spawn_agent_task(
         Arc::clone(&pending_ask),
         Arc::clone(&usage),
         task_id,
-        claude_model,
-        agy_model,
+        strength,
     )?;
 
     let app_bg = app.clone();
@@ -960,7 +944,7 @@ fn spawn_agent_task(
                     if let Some(pid) = task.parent_id.filter(|_| magi_runners::is_scout(&task.title)) {
                         let waiting = store.list_tasks(None, Some(pid)).unwrap_or_default();
                         let scouting = waiting.iter().any(|t| magi_runners::is_scout(&t.title) && !matches!(t.status.as_str(), "done" | "cancelled"));
-                        if !scouting && waiting.iter().any(|t| t.status == "open" && !magi_runners::waits_for_builds(&t.title, &t.description, "")) {
+                        if !scouting && waiting.iter().any(|t| t.status == "open" && !t.waits_for_builds()) {
                             if let Err(e) = launch_children(&app_bg, &repo, &db_path_bg, &store, pid, None) {
                                 let _ = app_bg.emit("magi://log", json!({ "level": "error", "lvl": "err", "agent": "MAGI", "task_id": pid, "title": "PLAN", "msg": e }));
                             }
@@ -1278,8 +1262,7 @@ async fn decide_task(
                 .and_then(|v| v.as_str())
                 .unwrap_or("claude")
                 .to_string();
-            let desc = res.pointer("/task/description").and_then(|v| v.as_str()).unwrap_or("");
-            let strength = parse_strength_from_desc(desc);
+            let strength = res.pointer("/task/strength").and_then(|v| v.as_str()).unwrap_or("medium");
             let _ = spawn_agent_task(
                 app.clone(),
                 repo.clone(),
@@ -1291,7 +1274,7 @@ async fn decide_task(
                 Arc::clone(&state.usage),
                 task_id,
                 &owner,
-                &strength,
+                strength,
             );
         }
     }
@@ -1723,7 +1706,7 @@ fn all_built(steps: &[&Task]) -> bool {
 /// The steps that check the work and can start now, because every step that builds it has ended.
 fn ready_checks(steps: &[Task]) -> Vec<&Task> {
     let (checks, builds): (Vec<&Task>, Vec<&Task>) =
-        steps.iter().partition(|t| magi_runners::waits_for_builds(&t.title, &t.description, ""));
+        steps.iter().partition(|t| t.waits_for_builds());
     if !all_built(&builds) {
         return Vec::new();
     }
@@ -1736,8 +1719,7 @@ fn step_ended(app: &AppHandle, repo: &Path, db_path: &Path, store: &Store, step:
     // Two steps can end at once, and each would start the same checks.
     static STARTING: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let Some(goal_id) = step.parent_id else { return };
-    let owner = step.owner_agent.as_deref().unwrap_or("");
-    if !magi_runners::waits_for_builds(&step.title, &step.description, owner) {
+    if !step.waits_for_builds() {
         let _one_at_a_time = STARTING.lock();
         let state = app.state::<AppState>();
         let steps = store.list_tasks(None, Some(goal_id)).unwrap_or_default();
@@ -1746,7 +1728,6 @@ fn step_ended(app: &AppHandle, repo: &Path, db_path: &Path, store: &Store, step:
             if state.running_tasks.lock().is_ok_and(|g| g.contains_key(&check.id)) {
                 continue;
             }
-            let (agent, strength) = planned_runner(&check.description);
             let _ = spawn_agent_task(
                 app.clone(),
                 repo.to_path_buf(),
@@ -1757,8 +1738,8 @@ fn step_ended(app: &AppHandle, repo: &Path, db_path: &Path, store: &Store, step:
                 Arc::clone(&state.graph_busy),
                 Arc::clone(&state.usage),
                 check.id,
-                &agent,
-                &strength,
+                check.planned_agent(),
+                check.planned_strength(),
             );
         }
     }
@@ -2262,7 +2243,7 @@ async fn quick_chat_model(
             "carbon" | "medium" => "medium",
             _ => "light",
         };
-        let model = gemini_model_for_strength(strength);
+        let model = model_for("antigravity", strength);
         let mut cmd = tokio::process::Command::new("agy");
         cmd.args([
             "-p",
@@ -2508,37 +2489,6 @@ async fn escalate_haiku_model(
     }))
 }
 
-fn parse_agent_from_desc(desc: &str) -> String {
-    let low = desc.to_lowercase();
-    if low.contains("[agent: antigravity") {
-        "antigravity".to_string()
-    } else if low.contains("[agent: local") {
-        "local".to_string()
-    } else {
-        "claude".to_string()
-    }
-}
-
-fn parse_strength_from_desc(desc: &str) -> String {
-    let low = desc.to_lowercase();
-    if low.contains("strength: heavy") {
-        "heavy".to_string()
-    } else if low.contains("strength: light") {
-        "light".to_string()
-    } else {
-        "medium".to_string()
-    }
-}
-
-/// Who runs a planned task, and how strong a model.
-fn planned_runner(desc: &str) -> (String, String) {
-    match parse_agent_from_desc(desc).as_str() {
-        // No agent runner drives the local model, so these would never start.
-        "local" => ("claude".to_string(), "light".to_string()),
-        agent => (agent.to_string(), parse_strength_from_desc(desc)),
-    }
-}
-
 #[tauri::command]
 fn list_rules(state: State<'_, AppState>) -> Result<Value, String> {
     let (repo, _db, store) = state.ctx_clone()?;
@@ -2575,6 +2525,10 @@ fn settle_rule(state: State<'_, AppState>, index: usize, text: String, keep: boo
         rules.remove(index);
     }
     magi_core::rules::save(&repo, &rules).map_err(|e| e.to_string())
+}
+
+fn assignment(spec: &magi_runners::Subtask) -> Assignment<'_> {
+    Assignment { agent: &spec.agent, strength: &spec.strength, kind: &spec.kind }
 }
 
 /// The planner's reason for a subtask lives on the task, so a plan reviewed later still has it.
@@ -2756,14 +2710,9 @@ async fn plan_goal(
     let mut subtasks = Vec::new();
     let mut md_rows = Vec::new();
     for spec in specs {
-        let child_desc = format!(
-            "{}\n{}",
-            magi_runners::task_tag(&spec.agent, &spec.strength, &spec.kind),
-            spec.description
-        );
-        let child_desc = with_why(child_desc, &spec);
+        let child_desc = with_why(spec.description.clone(), &spec);
         let child_res = store
-            .create_task(&spec.title, &child_desc, Some(parent_id))
+            .create_step(&spec.title, &child_desc, Some(parent_id), assignment(&spec))
             .map_err(|e| e.to_string())?;
         if child_res.get("ok").and_then(|v| v.as_bool()) == Some(true) {
             if let Some(child) = child_res.get("task").cloned() {
@@ -2842,7 +2791,7 @@ fn launch_children(
         if ch.status != "open" {
             continue;
         }
-        let (agent, strength) = planned_runner(&ch.description);
+        let (agent, strength) = (ch.planned_agent().to_string(), ch.planned_strength().to_string());
         if let Some(ov) = override_txt {
             let _ = store.send_message(
                 USER,
@@ -2851,7 +2800,7 @@ fn launch_children(
                 Some(ch.id),
             );
         }
-        if magi_runners::waits_for_builds(&ch.title, &ch.description, "") {
+        if ch.waits_for_builds() {
             checkers.push((ch.id, agent, strength));
         } else {
             builders.push((ch.id, agent, strength));
@@ -2930,12 +2879,8 @@ async fn plan_after_scouts(app: AppHandle, repo: PathBuf, db_path: PathBuf, stor
         Ok((_, _, specs)) => {
             let mut added = Vec::new();
             for spec in specs.iter().filter(|s| !magi_runners::is_scout(&s.title)) {
-                let desc = format!(
-                    "{}\n{}\n\nScout report:\n{reports}",
-                    magi_runners::task_tag(&spec.agent, &spec.strength, &spec.kind),
-                    spec.description
-                );
-                let made = store.create_task(&spec.title, &with_why(desc, spec), Some(goal_id));
+                let desc = format!("{}\n\nScout report:\n{reports}", spec.description);
+                let made = store.create_step(&spec.title, &with_why(desc, spec), Some(goal_id), assignment(spec));
                 if made.is_ok_and(|v| v["ok"] == true) {
                     added.push(format!("{} ({})", spec.title, spec.agent));
                 }
@@ -3056,7 +3001,7 @@ async fn run_task(
         Some(s) => s,
         None => {
             let task = store.get_task(task_id).map_err(|e| e.to_string())?;
-            parse_strength_from_desc(task.as_ref().map_or("", |t| t.description.as_str()))
+            task.as_ref().map_or("medium", |t| t.planned_strength()).to_string()
         }
     };
     let actual_agent = spawn_agent_task(
@@ -3222,13 +3167,9 @@ mod tests {
         let store = Store::open(dir.join("t.db")).unwrap();
         store.init().unwrap();
         let goal = store.create_task("goal", "", None).unwrap()["task"]["id"].as_i64().unwrap();
-        for (title, desc) in [
-            ("Scout: look", ""),
-            ("a", "[agent: claude | strength: light | kind: build]"),
-            ("b", "[agent: claude | strength: light | kind: build]"),
-            ("check", "[agent: claude | strength: light | kind: test]"),
-        ] {
-            store.create_task(title, desc, Some(goal)).unwrap();
+        for (title, kind) in [("Scout: look", ""), ("a", "build"), ("b", "build"), ("check", "test")] {
+            let plan = Assignment { agent: "claude", strength: "light", kind };
+            store.create_step(title, "", Some(goal), plan).unwrap();
         }
         let ready = |statuses: [&str; 4]| {
             let mut steps = store.list_tasks(None, Some(goal)).unwrap();

@@ -7,11 +7,11 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use magi_core::db::Store;
+use magi_core::db::{Assignment, Store};
 use magi_orchestrator::{AskFn, Orchestrator, SayFn};
 use magi_runners::{
-    claude_model_for_strength, ensure_test_suite_subtask, extract_json_array,
-    gemini_model_for_strength, AntigravityRunner, ClaudeRunner, Runner, Subtask,
+    ensure_test_suite_subtask, extract_json_array,
+    model_for, AntigravityRunner, ClaudeRunner, Runner, Subtask,
 };
 use serde_json::{json, Value};
 
@@ -197,14 +197,14 @@ async fn run_one_subtask(
     runners.insert(
         "claude".to_string(),
         Arc::new(ClaudeRunner::new(
-            Some(claude_model_for_strength(strength).to_string()),
+            Some(model_for("claude", strength).to_string()),
             None,
             None,
         )),
     );
     runners.insert(
         "antigravity".to_string(),
-        Arc::new(AntigravityRunner::new().with_model(gemini_model_for_strength(strength).to_string())),
+        Arc::new(AntigravityRunner::new().with_model(model_for("antigravity", strength).to_string())),
     );
 
     let orch = match Orchestrator::new(
@@ -305,7 +305,7 @@ async fn main() {
         report,
         "# MAGI End-to-End Test Run Report\n\n\
         - **Coordinator model:** `{OLLAMA_MODEL}` (thinking ON, `max_tokens: 4096`)\n\
-        - **Claude runner:** `claude` CLI (strength -> `claude_model_for_strength`)\n\
+        - **Claude runner:** `claude` CLI (strength -> `model_for`)\n\
         - **Antigravity runner:** `agy` CLI (Gemini-only, `agy` available = `{}`)\n\
         - **MCP server binary:** `{}` (exists = `{}`)\n\
         - **Per-subtask timeout:** `180s`\n\n---\n",
@@ -414,12 +414,9 @@ async fn main() {
         let mut claude_task: Option<(i64, String)> = None;
         let mut agy_task: Option<(i64, String)> = None;
         for spec in &final_specs {
-            let desc = format!(
-                "[agent: {} | strength: {}]\n{}",
-                spec.agent, spec.strength, spec.description
-            );
+            let plan = Assignment { agent: &spec.agent, strength: &spec.strength, kind: &spec.kind };
             let child = store
-                .create_task(&spec.title, &desc, Some(parent_id))
+                .create_step(&spec.title, &spec.description, Some(parent_id), plan)
                 .expect("create child");
             let cid = child["task"]["id"].as_i64().unwrap();
             if spec.agent == "claude" && claude_task.is_none() {

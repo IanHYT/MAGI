@@ -2843,12 +2843,6 @@ function escapeHtml(str) {
 
 // ==================== PLAN REVIEW ====================
 // Read from the stored tasks each time, so it survives closing the drawer and restarting.
-const PLAN_AGENTS = { claude: 'CLAUDE CODE', antigravity: 'ANTIGRAVITY', local: 'LOCAL LLM (runs on Claude)' };
-const PLAN_MODELS = {
-  claude: { light: 'haiku', medium: 'sonnet', heavy: 'opus' },
-  antigravity: { light: 'gemini hydrogen', medium: 'gemini carbon', heavy: 'gemini neon' },
-  local: { light: 'haiku', medium: 'haiku', heavy: 'haiku' },
-};
 // The agent and model the user picked for each kind of task. The app sends the real table.
 let taskRoutes = {
   kinds: [
@@ -2863,6 +2857,11 @@ let taskRoutes = {
     { id: 'claude', label: 'Claude', models: ['Haiku', 'Sonnet', 'Opus'] },
     { id: 'antigravity', label: 'Antigravity', models: ['Gemini Hydrogen', 'Gemini Carbon', 'Gemini Neon'] },
   ],
+};
+const agentLabel = id => (taskRoutes.agents.find(a => a.id === id) || { label: id || '' }).label.toUpperCase();
+const modelLabel = (agent, strength) => {
+  const a = taskRoutes.agents.find(a => a.id === agent);
+  return a ? a.models[['light', 'medium', 'heavy'].indexOf(strength)] || a.models[1] : '';
 };
 const kindLabel = id => (taskRoutes.kinds.find(k => k.id === id) || { label: '' }).label;
 
@@ -2883,17 +2882,10 @@ const STARTED_PLANS = new Set();
 
 function parseStep(task) {
   let body = String(task.description || '');
-  let agent = 'claude', strength = 'medium', kind = '', why = '';
-  const head = body.match(/^\[agent: *(\w+) *\| *strength: *(\w+)(?: *\| *kind: *(\w+))?\]\n?/i);
-  if (head) {
-    agent = PLAN_AGENTS[head[1].toLowerCase()] ? head[1].toLowerCase() : 'claude';
-    strength = PLAN_EFFORTS[head[2].toLowerCase()] ? head[2].toLowerCase() : 'medium';
-    kind = (head[3] || '').toLowerCase();
-    body = body.slice(head[0].length);
-  }
+  let why = '';
   const w = body.lastIndexOf('\nWhy: ');
   if (w >= 0) { why = body.slice(w + 6).trim(); body = body.slice(0, w); }
-  return { id: task.id, title: task.title, agent, strength, kind, description: body.trim(), why };
+  return { id: task.id, title: task.title, agent: task.agent || 'claude', strength: task.strength || 'medium', kind: task.kind || '', description: body.trim(), why };
 }
 
 // The goal and its steps, when nothing under it has started yet (finished scouting aside).
@@ -2969,13 +2961,13 @@ function renderPlanReview() {
       const f = d.draft;
       return `<div class="b-msg user pr-step"><div class="b-msg-head">${number} // EDITING</div>` +
         `TITLE<input class="pr-in" data-plan-field="title" value="${escapeHtml(f.title)}">` +
-        `<div style="display:flex;gap:6px"><div style="flex:1">AGENT${pick('agent', { claude: PLAN_AGENTS.claude, antigravity: PLAN_AGENTS.antigravity }, f.agent)}</div>` +
+        `<div style="display:flex;gap:6px"><div style="flex:1">AGENT${pick('agent', Object.fromEntries(taskRoutes.agents.map(a => [a.id, a.label.toUpperCase()])), f.agent)}</div>` +
         `<div style="flex:1">EFFORT${pick('strength', PLAN_EFFORTS, f.strength)}</div></div>` +
         `TYPE${pick('kind', Object.fromEntries([['', 'Not set'], ...taskRoutes.kinds.map(k => [k.id, k.label])]), f.kind || '')}` +
         `INSTRUCTIONS<textarea class="pr-in" rows="6" data-plan-field="description">${escapeHtml(f.description)}</textarea>` +
         `<div class="setting-row"><button data-plan-opt="save">Save step</button><button data-plan-opt="revert">Cancel edit</button></div></div>`;
     }
-    return `<div class="b-msg pr-step"><div class="b-msg-head">${number} // ${PLAN_AGENTS[x.agent]} // ${PLAN_EFFORTS[x.strength]} (${PLAN_MODELS[x.agent][x.strength]})${kindLabel(x.kind) ? ` // ${escapeHtml(kindLabel(x.kind).toUpperCase())}` : ''}</div>` +
+    return `<div class="b-msg pr-step"><div class="b-msg-head">${number} // ${escapeHtml(agentLabel(x.agent))} // ${PLAN_EFFORTS[x.strength]} (${escapeHtml(modelLabel(x.agent, x.strength))})${kindLabel(x.kind) ? ` // ${escapeHtml(kindLabel(x.kind).toUpperCase())}` : ''}</div>` +
       `<div class="pr-title">${escapeHtml(x.title)}</div>` +
       (x.why ? `<div class="pr-why">WHY: ${escapeHtml(x.why)}</div>` : '') +
       `<div class="pr-desc">${escapeHtml(x.description)}</div>` +
@@ -5054,7 +5046,7 @@ function renderLiveTreeNode(task, byParent) {
   el.dataset.taskId = String(task.id);
   el.dataset.taskStatus = task.status;
   el.innerHTML =
-    `<div class="tree-head"><b>${escapeHtml(owner)}</b><span>${taskNumber(task)} ${escapeHtml(task.title)}<em class="fold-badge"></em><br><small>${escapeHtml(inReview(task) ? 'in review' : task.status)} • ${escapeHtml(created)}</small>${task.owner_agent === 'claude' && /\[agent: antigravity/i.test(task.description || '') ? '<br><small class="rerouted">ANTIGRAVITY → CLAUDE</small>' : ''}</span>${agentAtWork(task) && task.owner_agent ? '<button type="button" class="tree-prod-btn" title="Stop this agent and resume it with a correction">⟳</button>' : ''}<button type="button" class="tree-kill-btn" title="Kill task tree">✕</button></div>` +
+    `<div class="tree-head"><b>${escapeHtml(owner)}</b><span>${taskNumber(task)} ${escapeHtml(task.title)}<em class="fold-badge"></em><br><small>${escapeHtml(inReview(task) ? 'in review' : task.status)} • ${escapeHtml(created)}</small>${task.agent && task.owner_agent && task.agent !== task.owner_agent ? `<br><small class="rerouted">${escapeHtml(agentLabel(task.agent))} → ${escapeHtml(agentLabel(task.owner_agent))}</small>` : ''}</span>${agentAtWork(task) && task.owner_agent ? '<button type="button" class="tree-prod-btn" title="Stop this agent and resume it with a correction">⟳</button>' : ''}<button type="button" class="tree-kill-btn" title="Kill task tree">✕</button></div>` +
     `<div class="kill-confirm-bar"><button type="button" class="btn-confirm-kill">[ CONFIRM KILL ]</button><button type="button" class="btn-cancel-kill">[ cancel ]</button></div>` +
     `<div class="trunk">${steps.map(([s, stCls, label], i) => {
       const w = stCls.includes('done') ? '100%' : stCls.includes('active') ? '55%' : '0%';

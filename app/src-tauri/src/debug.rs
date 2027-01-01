@@ -150,7 +150,7 @@ fn parse_action(line: &str) -> Option<(String, Proposal)> {
     let strength = words.next().map(str::to_lowercase);
     let valid = match action.as_str() {
         "prod" | "restart" | "kill" => agent.is_none(),
-        "switch" => matches!(agent.as_deref(), Some("claude" | "antigravity")),
+        "switch" => agent.as_deref().is_some_and(|a| magi_runners::AGENTS.iter().any(|known| known.id == a)),
         _ => false,
     };
     let note = note.trim_matches(|c: char| c.is_whitespace() || "*`".contains(c)).to_string();
@@ -270,7 +270,7 @@ pub async fn settle_proposal(
             if task.in_review() && is_running(&state, task_id) {
                 return Err("its work is being checked and merged, answer that first".into());
             }
-            let agent = p.agent.or(task.owner_agent).unwrap_or_else(|| "claude".to_string());
+            let agent = p.agent.or_else(|| task.owner_agent.clone()).unwrap_or_else(|| "claude".to_string());
             let handle = state.running_tasks.lock().ok().and_then(|mut g| g.remove(&task_id));
             if let Some(handle) = handle {
                 handle.abort();
@@ -293,7 +293,7 @@ pub async fn settle_proposal(
                 state.usage.clone(),
                 task_id,
                 &agent,
-                &p.strength.unwrap_or_else(|| crate::parse_strength_from_desc(&task.description)),
+                p.strength.as_deref().unwrap_or(task.planned_strength()),
             )?;
         }
         other => return Err(format!("unknown action {other}")),

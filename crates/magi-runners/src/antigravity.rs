@@ -12,15 +12,6 @@ use crate::base::{find_in_path, parse_json_line, stream_process, OnEvent, RunRes
 /// The CodeGraph entries are its read-only queries.
 const AGY_SESSION_SETTINGS: &str = r#"{"permissions":{"allow":["mcp(harness/*)","command(codegraph explore)","command(codegraph node)","command(codegraph query)","command(codegraph callers)","command(codegraph callees)","command(codegraph impact)","command(node)"]}}"#;
 
-/// Gemini-only model selection for Antigravity by task strength.
-pub fn gemini_model_for_strength(strength: &str) -> &'static str {
-    match strength.to_lowercase().as_str() {
-        "light" => "gemini-4-hydrogen",
-        "heavy" => "gemini-4-neon",
-        _ => "gemini-4-carbon",
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct AntigravityRunner {
     pub exe: String,

@@ -67,22 +67,17 @@ pub(crate) struct PlanStep {
 }
 
 impl PlanStep {
+    /// Anything unknown falls back, because a model may have written it.
+    fn assignment(&self) -> Assignment<'_> {
+        Assignment {
+            agent: magi_runners::agent_named(&self.agent).map_or("claude", |a| a.id),
+            strength: if matches!(self.strength.as_str(), "light" | "heavy") { &self.strength } else { "medium" },
+            kind: if magi_runners::known_kind(&self.kind) { &self.kind } else { "" },
+        }
+    }
+
     fn stored_description(&self) -> String {
-        let agent = match self.agent.as_str() {
-            "antigravity" => "antigravity",
-            "local" => "local",
-            _ => "claude",
-        };
-        let strength = match self.strength.as_str() {
-            "light" => "light",
-            "heavy" => "heavy",
-            _ => "medium",
-        };
-        let mut out = format!(
-            "{}\n{}",
-            magi_runners::task_tag(agent, strength, &self.kind),
-            self.description.trim()
-        );
+        let mut out = self.description.trim().to_string();
         if !self.why.trim().is_empty() {
             out.push_str(&format!("\nWhy: {}", self.why.trim().replace('\n', " ")));
         }
@@ -134,7 +129,7 @@ fn replace_pending(
     }
     for step in steps {
         let res = store
-            .create_task(step.title.trim(), &step.stored_description(), Some(parent_id))
+            .create_step(step.title.trim(), &step.stored_description(), Some(parent_id), step.assignment())
             .map_err(|e| e.to_string())?;
         if res.get("ok").and_then(|v| v.as_bool()) != Some(true) {
             return Err(res["error"].as_str().unwrap_or("could not save a step").to_string());
@@ -234,10 +229,9 @@ mod tests {
     fn parse_revision_reads_a_fenced_reply() {
         let r = parse_revision("Sure {not json}\n```json\n{\"note\":\"n\",\"steps\":[{\"title\":\"t\",\"strength\":\"heavy\",\"kind\":\"modelling\",\"why\":\"a\\nb\"}]}\n```").unwrap();
         assert_eq!(r.note, "n");
-        assert_eq!(
-            r.steps[0].stored_description(),
-            "[agent: claude | strength: heavy | kind: modelling]\n\nWhy: a b"
-        );
+        assert_eq!(r.steps[0].stored_description(), "\nWhy: a b");
+        let plan = r.steps[0].assignment();
+        assert_eq!((plan.agent, plan.strength, plan.kind), ("claude", "heavy", "modelling"));
         assert!(parse_revision("no plan here").is_none());
     }
 }

@@ -1,25 +1,75 @@
-//! Which agent and model does which kind of work: the user's table, and the tag that stores the
-//! result on a task.
+//! The one list of agents MAGI can run, and the user's table of which one does which kind of work.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use serde_json::{json, Value};
 
-use crate::backup_power::{is_scout, Subtask};
+use crate::backup_power::Subtask;
+use crate::base::{find_in_path, Runner};
+use crate::{AntigravityRunner, ClaudeRunner};
 
 /// An agent the user can pick, with the model it runs at each strength.
-/// A new provider needs one entry here and a runner.
+/// A new provider needs one entry here and a `Runner`.
 pub struct Agent {
     pub id: &'static str,
     pub label: &'static str,
-    /// Light, medium, heavy.
-    pub models: [&'static str; 3],
+    /// The command it runs.
+    cli: &'static str,
+    /// Other names a planner may use for it.
+    aliases: &'static [&'static str],
+    /// The model id and its name on screen, for light, medium and heavy work.
+    models: [(&'static str, &'static str); 3],
+    runner: fn(&'static str) -> Arc<dyn Runner>,
+}
+
+impl Agent {
+    pub fn installed(&self) -> bool {
+        find_in_path(self.cli).is_some()
+    }
+
+    /// Anything but light or heavy counts as medium.
+    pub fn model(&self, strength: &str) -> &'static str {
+        let size = STRENGTHS.iter().position(|s| strength.eq_ignore_ascii_case(s)).unwrap_or(1);
+        self.models[size].0
+    }
+
+    pub fn runner(&self, strength: &str) -> Arc<dyn Runner> {
+        (self.runner)(self.model(strength))
+    }
 }
 
 pub const AGENTS: &[Agent] = &[
-    Agent { id: "claude", label: "Claude", models: ["Haiku", "Sonnet", "Opus"] },
-    Agent { id: "antigravity", label: "Antigravity", models: ["Gemini Hydrogen", "Gemini Carbon", "Gemini Neon"] },
+    Agent {
+        id: "claude",
+        label: "Claude",
+        cli: "claude",
+        aliases: &[],
+        models: [("haiku", "Haiku"), ("sonnet", "Sonnet"), ("opus", "Opus")],
+        runner: |model| Arc::new(ClaudeRunner::new(Some(model.to_string()), None, None)),
+    },
+    Agent {
+        id: "antigravity",
+        label: "Antigravity",
+        cli: "agy",
+        aliases: &["agy", "gemini"],
+        models: [
+            ("gemini-4-hydrogen", "Gemini Hydrogen"),
+            ("gemini-4-carbon", "Gemini Carbon"),
+            ("gemini-4-neon", "Gemini Neon"),
+        ],
+        runner: |model| Arc::new(AntigravityRunner::new().with_model(model)),
+    },
 ];
+
+pub fn agent_named(name: &str) -> Option<&'static Agent> {
+    AGENTS.iter().find(|a| a.id == name || a.aliases.contains(&name))
+}
+
+/// Empty for an agent that is not in the list.
+pub fn model_for(agent: &str, strength: &str) -> &'static str {
+    agent_named(agent).map_or("", |a| a.model(strength))
+}
 
 const STRENGTHS: [&str; 3] = ["light", "medium", "heavy"];
 
@@ -98,44 +148,13 @@ pub fn routes_view(routes: &Routes) -> Value {
         .collect();
     let agents: Vec<Value> = AGENTS
         .iter()
-        .map(|a| json!({ "id": a.id, "label": a.label, "models": a.models }))
+        .map(|a| json!({ "id": a.id, "label": a.label, "models": a.models.map(|(_, name)| name) }))
         .collect();
     json!({ "kinds": kinds, "agents": agents })
 }
 
 pub fn known_kind(kind: &str) -> bool {
     KINDS.iter().any(|(id, ..)| *id == kind)
-}
-
-/// The first line of a planned task's description.
-pub fn task_tag(agent: &str, strength: &str, kind: &str) -> String {
-    if known_kind(kind) {
-        format!("[agent: {agent} | strength: {strength} | kind: {kind}]")
-    } else {
-        format!("[agent: {agent} | strength: {strength}]")
-    }
-}
-
-fn tag_field(description: &str, field: &str) -> Option<String> {
-    let tag = description.strip_prefix('[')?.split(']').next()?;
-    tag.split('|').find_map(|part| {
-        let (key, value) = part.split_once(':')?;
-        key.trim().eq_ignore_ascii_case(field).then(|| value.trim().to_lowercase())
-    })
-}
-
-/// Whether a task starts only after the building is finished, and works on top of it.
-/// `owner` is who runs it, or empty when nobody does yet. Tasks saved before kinds existed go by
-/// agent: back then Antigravity only tested.
-pub fn waits_for_builds(title: &str, description: &str, owner: &str) -> bool {
-    if is_scout(title) {
-        return false;
-    }
-    match tag_field(description, "kind").as_deref() {
-        Some("test") => true,
-        Some("build" | "modelling" | "creative" | "scout") => false,
-        _ => owner == "antigravity" || tag_field(description, "agent").as_deref() == Some("antigravity"),
-    }
 }
 
 #[cfg(test)]
@@ -176,22 +195,21 @@ mod tests {
     }
 
     #[test]
+    fn agents_are_found_by_any_name_and_strength_picks_the_model() {
+        assert_eq!(agent_named("gemini").unwrap().id, "antigravity");
+        assert!(agent_named("local").is_none());
+        assert_eq!((model_for("claude", "HEAVY"), model_for("claude", "?"), model_for("antigravity", "light")), ("opus", "sonnet", "gemini-4-hydrogen"));
+        for agent in AGENTS {
+            assert_eq!(agent.runner("light").name(), agent.id);
+        }
+    }
+
+    #[test]
     fn bad_choices_are_refused_or_ignored() {
         let mut routes = load_routes(Some(r#"{"build":"nobody","test":"","creative":"claude:light"}"#));
         assert_eq!((routes["build"].as_str(), routes["test"].as_str(), routes["creative"].as_str()), ("claude", "", "claude:light"));
         assert!(set_route(&mut routes, "build", "claude:huge").is_err());
         assert!(set_route(&mut routes, "cooking", "claude").is_err());
         assert_eq!(load_routes(Some("not json")), load_routes(None));
-    }
-
-    #[test]
-    fn only_checking_steps_wait_for_the_build() {
-        let tagged = |agent: &str, kind: &str| format!("{}\nDo it", task_tag(agent, "light", kind));
-        assert!(!waits_for_builds("Draw the logo", &tagged("antigravity", "creative"), ""));
-        assert!(waits_for_builds("Test it", &tagged("claude", "test"), "claude"));
-        assert!(!waits_for_builds("Scout: look", &tagged("antigravity", ""), ""));
-        // Saved before kinds existed.
-        assert!(waits_for_builds("Test it", "[agent: antigravity | strength: light]\nx", "claude"));
-        assert!(!waits_for_builds("Build it", "[agent: claude | strength: light]\nx", ""));
     }
 }
