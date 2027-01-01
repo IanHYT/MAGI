@@ -1,0 +1,67 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+# A newer push to the same branch or PR replaces the run in progress.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    # The app and its tests rely on Windows tools (cmd, taskkill, WebView2).
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    env:
+      # Keep the build smaller and the cache useful: no incremental data, no debug symbols.
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_TERM_COLOR: always
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      # Lines outside the script become blank, so errors show index.html's own line numbers.
+      - name: Check the UI script parses
+        run: |
+          awk '/<script[^>]*>/ {on=1; print ""; next} /<\/script>/ {on=0} {print on ? $0 : ""}' app/ui/index.html > "$RUNNER_TEMP/ui.js"
+          grep -q '[^[:space:]]' "$RUNNER_TEMP/ui.js" || { echo "No inline script found in app/ui/index.html"; exit 1; }
+          node --check "$RUNNER_TEMP/ui.js"
+
+      - name: Install stable Rust with clippy
+        id: rust
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy --no-self-update
+          rustup default stable
+          echo "version=$(rustc --version | cut -d' ' -f2)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: cargo-${{ runner.os }}-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-${{ steps.rust.outputs.version }}-
+
+      - name: Test
+        run: cargo test --workspace --locked
+
+      # Warnings are shown but do not fail the run; only clippy errors do.
+      # Runs after a test failure too, so one run reports both.
+      - name: Clippy
+        if: ${{ !cancelled() && steps.rust.outcome == 'success' }}
+        run: cargo clippy --workspace --all-targets --locked
